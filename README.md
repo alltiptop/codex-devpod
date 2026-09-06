@@ -1,0 +1,178 @@
+# codex-devpod
+
+Run Codex against any DevPod workspace while keeping OpenAI authentication on
+the host. No `auth.json`, API key, access token, keyring, SSH agent, or GPG agent
+is forwarded by this tool.
+
+```text
+host Codex TUI -> authenticated host app-server -> SSH -> DevPod exec-server
+       auth                  loopback only                    files and commands
+```
+
+This mirrors a remote-editor setup: the UI and credentials stay on the trusted
+host, while repository reads, writes, and commands happen inside the
+devcontainer. It does not modify `.devcontainer` files or DevPod contexts.
+
+> Codex app-server, exec-server, and their WebSocket transport are currently
+> experimental. See the official [Codex App Server documentation](https://learn.chatgpt.com/docs/app-server).
+
+## Philosophy
+
+Unix way: one tool, one job, minimal dependencies. `codex-devpod` only connects
+host-authenticated Codex to an existing DevPod devcontainer. It ships no skills,
+`AGENTS.md`, prompts, MCP servers, plugins, or extensions, and changes no project
+or host configuration. Keep project-specific tooling in the project and personal
+tooling in host Codex.
+
+Keeping Codex authentication and host agents outside the container reduces
+exposure to supply-chain attacks and prompt injections from project content. It
+is a narrow isolation boundary, not a guarantee that untrusted content is safe.
+
+## Dependencies
+
+Required on the host:
+
+- Bash 3.2 or newer. macOS includes a suitable `/bin/bash`; Alpine and other
+  minimal distributions normally require Bash to be installed separately.
+- The [`devpod` CLI](https://devpod.sh/), with the intended provider and
+  workspace already configured.
+- An authenticated `codex` CLI with `--remote`, `app-server`, and `exec-server`
+  support. The wrapper checks these capabilities before connecting.
+- Standard Unix utilities: `awk`, `sed`, `tail`, `tr`, `mktemp`, `uname`, and
+  basic file/process commands normally supplied by macOS, GNU coreutils, or
+  BusyBox.
+
+The [devcontainer](https://containers.dev/) must provide a POSIX-compatible
+shell and common base utilities such as `grep`, `sed`, `tail`, `tr`, `uname`,
+`id`, `mkdir`, `chmod`, `mv`, and `cat`. It must also ultimately have a
+compatible Codex executable: either install Codex in the image, or allow the
+wrapper to cache the standalone host binary when the host and container OS and
+architecture match.
+
+> macOS compatibility has not been tested yet. The wrapper targets the bundled
+> Bash 3.2 and has a `macos-latest` CI job prepared for when the project is
+> published.
+
+Conditional and optional dependencies:
+
+| Dependency | When it is used | Fallback or way to avoid it |
+| --- | --- | --- |
+| OpenSSH client with `ssh -G` | Automatic `workdir` detection for an explicitly named DevPod workspace | Run without `WORKSPACE` from a project containing `.devcontainer`, or pass `--workdir` |
+| `python3` or `python` | Selecting free local ports | Bash chooses and probes random high ports |
+| `nc` | Checking whether a local TCP port is open | Bash `/dev/tcp` support |
+| `openssl` | Generating the per-run authentication token | `/dev/urandom` with `od` |
+| `sha256sum` or `shasum`, plus `awk` | Verifying a synchronized Codex binary on both host and container | Install compatible Codex in the container and use `--sync=never` |
+| `gzip` on both sides | Compressing a synchronized Codex binary | Uncompressed transfer |
+| `install` | Copying the wrapper during installation | `cp` plus `chmod` |
+
+Docker and Podman are not direct dependencies of this wrapper; DevPod uses the
+runtime required by its configured provider. `jq` and Node.js are not required.
+Git is only needed for the clone-based installation example, not at runtime.
+
+Running `tests/test.sh` requires Bash and Python 3. DevPod and Codex are mocked
+by the test suite, and Docker/Podman are not needed for the normal tests.
+
+## Install
+
+The installer is POSIX `sh` compatible and installs only the wrapper script.
+
+```sh
+git clone https://github.com/YOUR-NAME/codex-devpod.git
+cd codex-devpod
+./install.sh
+```
+
+Sign in once on the host:
+
+```sh
+codex login
+```
+
+For host-side OS credential storage, add this to `~/.codex/config.toml`:
+
+```toml
+cli_auth_credentials_store = "keyring"
+```
+
+Codex caches and refreshes host login sessions; see the official
+[authentication documentation](https://learn.chatgpt.com/docs/auth).
+
+## Use
+
+```sh
+cd path/to/project
+codex-devpod
+codex-devpod -- --model gpt-5.6-sol
+
+codex-devpod my-workspace
+codex-devpod --workdir /workspace my-workspace
+codex-devpod my-workspace -- --model gpt-5.6-sol
+```
+
+With no `WORKSPACE`, the wrapper searches the current directory and its parents
+for `.devcontainer/devcontainer.json`, `.devcontainer.json`, or exactly one
+`.devcontainer/*/devcontainer.json`. It passes that project folder to DevPod and
+reads `workspaceFolder`, then the `target` in `workspaceMount`, falling back to
+`/workspaces/PROJECT_NAME`. The resulting directory is verified inside the
+running workspace before Codex starts. Ambiguous or invalid configurations fail
+with a warning and ask for an explicit workspace or `--workdir`.
+
+An explicit workspace can be a DevPod name or folder accepted by `devpod ssh`.
+Wrapper options go before it; remaining arguments are passed to the Codex TUI.
+Use `--` before Codex arguments when omitting `WORKSPACE`.
+
+For an explicitly named workspace, the remote working directory is read from
+the effective configuration of the DevPod-generated `WORKSPACE.devpod` SSH
+alias. Both discovery paths verify the directory with a short DevPod command
+under the configured container user. The probe does not use root or start
+configured DevPod services. If the alias is unavailable (for example, when
+passing a folder instead of a workspace name), specify `--workdir` explicitly.
+
+The wrapper uses a compatible Codex already in the container when possible. On
+matching host and container platforms, it can cache the standalone host binary
+in the container to keep both protocol versions identical. Only the executable
+is copied—never credentials. For a different OS, architecture, or libc, install
+Codex in the container and set `CODEX_DEVPOD_REMOTE_CODEX` if it is not on
+`PATH`.
+
+Configuration precedence is CLI option, then environment variable, then
+automatic detection/default:
+
+| Variable                        | Purpose                                               | Default value                   |
+| ---                             | ---                                                   | ---                             |
+| `CODEX_DEVPOD_CONTEXT`          | DevPod context                                        | Current DevPod context          |
+| `CODEX_DEVPOD_WORKDIR`          | Absolute container working directory                  | Auto-detected                   |
+| `CODEX_DEVPOD_REMOTE_CODEX`     | Container Codex command or path; disables sync        | Auto-detected                   |
+| `CODEX_DEVPOD_SYNC`             | Remote Codex sync mode: `auto`, `always`, or `never`  | `auto`                          |
+| `CODEX_DEVPOD_CODEX`            | Host Codex command or path                            | `codex`                         |
+| `CODEX_DEVPOD_HOST_BINARY`      | Standalone host binary used for sync                  | Resolved host Codex executable  |
+| `CODEX_DEVPOD_DEVPOD`           | DevPod command or path                                | `devpod`                        |
+| `CODEX_DEVPOD_TIMEOUT`          | Startup timeout in seconds                            | `20`                            |
+| `CODEX_DEVPOD_LOCAL_EXEC_PORT`  | Fixed host-side exec tunnel port                      | Auto-selected free port         |
+| `CODEX_DEVPOD_LOCAL_APP_PORT`   | Fixed host-side app-server port                       | Auto-selected free port         |
+| `CODEX_DEVPOD_REMOTE_EXEC_PORT` | Fixed container exec-server port                      | Auto-selected high port         |
+| `CODEX_DEVPOD_DEBUG`            | Set to `1` for diagnostics and retained logs          | Disabled                        |
+| `CODEX_DEVPOD_KEEP_LOGS`        | Set to `1` to retain runtime logs                     | Disabled                        |
+| `CODEX_DEVPOD_INSTALL_DIR`      | Installer destination                                 | `~/.local/bin`                  |
+
+Run `codex-devpod --help` for the CLI options. Uninstall with
+`./install.sh --uninstall`.
+
+## Security notes
+
+- The host app-server listens only on `127.0.0.1`, requires a per-run random
+  token, and is not reverse-forwarded into the container.
+- Codex credentials and SSH/GPG agents are not forwarded; remote processes use
+  a dedicated credential-free `CODEX_HOME`.
+- The wrapper does not request root; commands run as DevPod's configured
+  devcontainer user.
+- Project content can still influence Codex, and Codex can modify the mounted
+  project. Host integrations and anything exposed by DevPod remain in the user's
+  trust boundary.
+
+This is an independent community project and is not affiliated with OpenAI or
+DevPod.
+
+## License
+
+[MIT](LICENSE)
