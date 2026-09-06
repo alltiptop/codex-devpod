@@ -5,9 +5,51 @@ umask 077
 
 readonly PROGRAM_NAME="codex-devpod"
 readonly PROGRAM_VERSION="0.1.0"
+readonly ANSI_RESET=$'\033[0m'
+readonly ANSI_BLUE=$'\033[34m'
+readonly ANSI_ORANGE=$'\033[38;5;208m'
+readonly ANSI_RED=$'\033[31m'
+
+color_enabled=0
+if [[ -t 2 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then
+  color_enabled=1
+fi
+
+print_message() {
+  local level=$1
+  local level_color
+  shift
+
+  if ((color_enabled == 0)); then
+    if [[ $level == info ]]; then
+      printf '%s: %s\n' "$PROGRAM_NAME" "$*" >&2
+    else
+      printf '%s: %s: %s\n' "$PROGRAM_NAME" "$level" "$*" >&2
+    fi
+    return
+  fi
+
+  if [[ $level == info ]]; then
+    printf '%s%s:%s %s\n' "$ANSI_BLUE" "$PROGRAM_NAME" "$ANSI_RESET" "$*" >&2
+    return
+  fi
+
+  case "$level" in
+    warning) level_color=$ANSI_ORANGE ;;
+    error) level_color=$ANSI_RED ;;
+    *) level_color=$ANSI_RESET ;;
+  esac
+  printf '%s%s:%s %s%s: %s%s\n' \
+    "$ANSI_BLUE" "$PROGRAM_NAME" "$ANSI_RESET" \
+    "$level_color" "$level" "$*" "$ANSI_RESET" >&2
+}
 
 log() {
-  printf '%s: %s\n' "$PROGRAM_NAME" "$*" >&2
+  print_message info "$*"
+}
+
+warn() {
+  print_message warning "$*"
 }
 
 debug() {
@@ -17,7 +59,7 @@ debug() {
 }
 
 die() {
-  log "error: $*"
+  print_message error "$*"
   exit 1
 }
 
@@ -133,29 +175,35 @@ normalize_arch() {
   esac
 }
 
+tcp_probe=""
+local_port_picker=""
+
 tcp_is_open() {
   local port=$1
 
-  if command -v nc >/dev/null 2>&1; then
-    nc -z -w 1 127.0.0.1 "$port" >/dev/null 2>&1
-  else
-    (exec 9<>"/dev/tcp/127.0.0.1/$port") >/dev/null 2>&1
-  fi
+  case "$tcp_probe" in
+    nc) nc -z -w 1 127.0.0.1 "$port" >/dev/null 2>&1 ;;
+    bash) (exec 9<>"/dev/tcp/127.0.0.1/$port") >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
 }
 
 pick_local_port() {
   local candidate
   local attempt
 
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
-    return
-  fi
-
-  if command -v python >/dev/null 2>&1; then
-    python -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
-    return
-  fi
+  case "$local_port_picker" in
+    python3)
+      python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+      return
+      ;;
+    python)
+      python -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+      return
+      ;;
+    random) ;;
+    *) return 1 ;;
+  esac
 
   for ((attempt = 0; attempt < 50; attempt++)); do
     candidate=$((20000 + ((RANDOM + $$ + attempt) % 40000)))
@@ -517,11 +565,11 @@ if [[ -z $workspace ]]; then
   else
     discovery_status=$?
     if [[ $discovery_status == 2 ]]; then
-      log "warning: $devcontainer_discovery_error"
+      warn "$devcontainer_discovery_error"
     else
-      log "warning: no devcontainer configuration found from the current directory"
+      warn "no devcontainer configuration found from the current directory"
     fi
-    log "warning: pass WORKSPACE explicitly"
+    warn "pass WORKSPACE explicitly"
     exit 2
   fi
 fi
@@ -580,65 +628,11 @@ remote_ssh() {
     "$workspace"
 }
 
-remote_capture() {
-  remote_ssh --start-services=false --command "$1"
-}
-
 last_nonempty_line() {
   sed '/^[[:space:]]*$/d' | tail -n 1 | tr -d '\r'
 }
 
-resolve_remote_codex() {
-  local requested=$1
-  local quoted
-  local output
-
-  quoted=$(shell_quote "$requested")
-  output=$(remote_capture "set -eu
-candidate=$quoted
-command -v \"\$candidate\"" 2>/dev/null) || return 1
-  printf '%s\n' "$output" | last_nonempty_line
-}
-
-remote_codex_version() {
-  local executable=$1
-  local quoted
-  local output
-
-  quoted=$(shell_quote "$executable")
-  output=$(remote_capture "set -eu
-p=$quoted
-\"\$p\" --help 2>&1 | grep -q -e '--remote'
-\"\$p\" exec-server --help 2>&1 | grep -q -e '--listen'
-printf '__CODEX_DEVPOD_VERSION__'
-\"\$p\" --version 2>&1 | sed '/^[[:space:]]*$/d' | tail -n 1 | tr -d '\r'" 2>/dev/null) || return 1
-  printf '%s\n' "$output" | sed -n 's/^__CODEX_DEVPOD_VERSION__//p' | last_nonempty_line
-}
-
-verify_remote_workdir() {
-  local candidate=$1
-  local output
-  local detected
-
-  [[ $candidate == /* && $candidate != *$'\n'* && $candidate != *$'\r'* ]] || return 1
-  output=$(remote_ssh \
-    --start-services=false \
-    --workdir "$candidate" \
-    --command 'set -eu
-working_directory=$(pwd -P)
-case "$working_directory" in
-  /*) ;;
-  *) exit 1 ;;
-esac
-[ -d "$working_directory" ] || exit 1
-printf "__CODEX_DEVPOD_WORKDIR__%s\n" "$working_directory"' 2>/dev/null) || return 1
-
-  detected=$(printf '%s\n' "$output" | sed -n 's/^__CODEX_DEVPOD_WORKDIR__//p' | last_nonempty_line)
-  [[ $detected == /* ]] || return 1
-  printf '%s\n' "$detected"
-}
-
-detect_remote_workdir() {
+detect_remote_workdir_candidate() {
   local ssh_executable
   local ssh_target
   local ssh_configuration
@@ -678,50 +672,96 @@ detect_remote_workdir() {
     *) return 1 ;;
   esac
   [[ $detected == /* && $detected != *$'\n'* && $detected != *$'\r'* ]] || return 1
-  verify_remote_workdir "$detected"
+  printf '%s\n' "$detected"
 }
 
-detect_remote_cache() {
-  local output
+tagged_value() {
+  local output=$1
+  local tag=$2
 
-  output=$(remote_capture 'set -eu
-if [ -n "${XDG_CACHE_HOME:-}" ]; then
-  printf "%s\n" "$XDG_CACHE_HOME"
-elif [ -n "${HOME:-}" ]; then
-  printf "%s\n" "$HOME/.cache"
+  printf '%s\n' "$output" | sed -n "s/^${tag}//p" | last_nonempty_line
+}
+
+remote_preflight() {
+  local workdir=$1
+  local remote_candidate=${requested_remote_codex:-codex}
+  local inspect_cached=0
+  local quoted_candidate
+  local quoted_inspect_cached
+  local quoted_version_slug
+
+  if [[ -z $requested_remote_codex && $sync_mode != never ]]; then
+    inspect_cached=1
+  fi
+  quoted_candidate=$(shell_quote "$remote_candidate")
+  quoted_inspect_cached=$(shell_quote "$inspect_cached")
+  quoted_version_slug=$(shell_quote "$host_version_slug")
+
+  remote_ssh \
+    --start-services=false \
+    --workdir "$workdir" \
+    --command "set -eu
+inspect_codex() (
+  label=\$1
+  requested=\$2
+  resolved=\$(command -v \"\$requested\" 2>/dev/null || true)
+  [ -n \"\$resolved\" ] || exit 0
+  printf '__CODEX_DEVPOD_PREFLIGHT_%s__%s\\n' \"\$label\" \"\$resolved\"
+  \"\$resolved\" --help 2>&1 | grep -q -e '--remote' || exit 0
+  \"\$resolved\" exec-server --help 2>&1 | grep -q -e '--listen' || exit 0
+  version_output=\$(\"\$resolved\" --version 2>&1 || true)
+  version=\$(printf '%s\\n' \"\$version_output\" | sed '/^[[:space:]]*\$/d' | tail -n 1 | tr -d '\\r')
+  [ -n \"\$version\" ] || exit 0
+  printf '__CODEX_DEVPOD_PREFLIGHT_%s_VERSION__%s\\n' \"\$label\" \"\$version\"
+)
+
+working_directory=\$(pwd -P)
+case \"\$working_directory\" in
+  /*) ;;
+  *) exit 1 ;;
+esac
+[ -d \"\$working_directory\" ] || exit 1
+
+if [ -n \"\${XDG_CACHE_HOME:-}\" ]; then
+  remote_cache=\$XDG_CACHE_HOME
+elif [ -n \"\${HOME:-}\" ]; then
+  remote_cache=\$HOME/.cache
 else
-  printf "/tmp/codex-devpod-%s\n" "$(id -u)"
-fi') || return 1
-  printf '%s\n' "$output" | last_nonempty_line
-}
+  remote_cache=/tmp/codex-devpod-\$(id -u)
+fi
 
-detect_remote_platform() {
-  local output
-
-  output=$(remote_capture 'set -eu
-printf "%s\n" "$(uname -s)"
-printf "%s\n" "$(uname -m)"') || return 1
-  printf '%s\n' "$output" | sed '/^[[:space:]]*$/d' | tail -n 2 | tr -d '\r'
-}
-
-remote_file_sha256() {
-  local file=$1
-  local quoted
-  local output
-
-  quoted=$(shell_quote "$file")
-  output=$(remote_capture "set -eu
-file=$quoted
-if [ ! -f \"\$file\" ]; then
-  exit 3
-elif command -v sha256sum >/dev/null 2>&1; then
-  sha256sum \"\$file\" | awk '{print \$1}'
-elif command -v shasum >/dev/null 2>&1; then
-  shasum -a 256 \"\$file\" | awk '{print \$1}'
+printf '__CODEX_DEVPOD_PREFLIGHT_WORKDIR__%s\\n' \"\$working_directory\"
+printf '__CODEX_DEVPOD_PREFLIGHT_CACHE__%s\\n' \"\$remote_cache\"
+printf '__CODEX_DEVPOD_PREFLIGHT_OS__%s\\n' \"\$(uname -s)\"
+printf '__CODEX_DEVPOD_PREFLIGHT_ARCH__%s\\n' \"\$(uname -m)\"
+if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
+  printf '%s\\n' '__CODEX_DEVPOD_PREFLIGHT_SHA256__yes'
 else
-  exit 4
-fi" 2>/dev/null) || return 1
-  printf '%s\n' "$output" | last_nonempty_line
+  printf '%s\\n' '__CODEX_DEVPOD_PREFLIGHT_SHA256__no'
+fi
+if command -v gzip >/dev/null 2>&1; then
+  printf '%s\\n' '__CODEX_DEVPOD_PREFLIGHT_GZIP__yes'
+else
+  printf '%s\\n' '__CODEX_DEVPOD_PREFLIGHT_GZIP__no'
+fi
+
+inspect_codex CODEX $quoted_candidate
+
+inspect_cached=$quoted_inspect_cached
+cached_codex=\$remote_cache/codex-devpod/bin/$quoted_version_slug/codex
+if [ \"\$inspect_cached\" = 1 ] && [ -f \"\$cached_codex\" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    cached_hash=\$(sha256sum \"\$cached_codex\" | awk '{print \$1}')
+  elif command -v shasum >/dev/null 2>&1; then
+    cached_hash=\$(shasum -a 256 \"\$cached_codex\" | awk '{print \$1}')
+  else
+    cached_hash=
+  fi
+  if [ -n \"\$cached_hash\" ]; then
+    printf '__CODEX_DEVPOD_PREFLIGHT_CACHED_HASH__%s\\n' \"\$cached_hash\"
+  fi
+  inspect_codex CACHED \"\$cached_codex\"
+fi"
 }
 
 SYNCED_REMOTE_CODEX=""
@@ -735,13 +775,14 @@ sync_host_codex() {
   local remote_dir
   local remote_path
   local remote_tmp
-  local remote_hash=""
-  local remote_has_gzip=""
+  local remote_hash=${preflight_cached_hash:-}
+  local installed_version=${preflight_cached_version:-}
+  local install_output
   local install_command
+  local receive_command
   local quoted_dir
   local quoted_path
   local quoted_tmp
-  local installed_version
 
   host_os=$(uname -s)
   host_arch=$(normalize_arch "$(uname -m)")
@@ -755,19 +796,25 @@ sync_host_codex() {
     debug "host Codex command is not a standalone native executable"
     return 1
   fi
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    warn "sha256sum/shasum not found; skipping host Codex synchronization"
+    return 1
+  fi
   host_hash=$(sha256_file "$host_sync_binary") || {
-    debug "neither sha256sum nor shasum is available on the host"
+    warn "could not calculate the host Codex SHA-256; skipping synchronization"
     return 1
   }
+  if [[ $preflight_remote_sha256 != yes ]]; then
+    warn "sha256sum/shasum not found in DevPod; skipping host Codex synchronization"
+    return 1
+  fi
 
   remote_dir="$remote_cache/codex-devpod/bin/$host_version_slug"
   remote_path="$remote_dir/codex"
   remote_tmp="$remote_dir/.codex-upload-$$-$RANDOM"
   validate_single_line "remote Codex cache path" "$remote_path"
 
-  remote_hash=$(remote_file_sha256 "$remote_path" 2>/dev/null || true)
   if [[ $remote_hash == "$host_hash" ]]; then
-    installed_version=$(remote_codex_version "$remote_path" 2>/dev/null || true)
     if [[ $installed_version == "$host_version" ]]; then
       debug "using cached host Codex binary at $remote_path"
       SYNCED_REMOTE_CODEX=$remote_path
@@ -775,44 +822,70 @@ sync_host_codex() {
     fi
   fi
 
-  log "caching $host_version inside DevPod (no credentials are copied)"
+  log "caching $host_version inside DevPod; this can take some time (no credentials are copied)"
+  log "setup: mkdir; gzip/cat; chmod; mv; SHA-256; codex --version"
   quoted_dir=$(shell_quote "$remote_dir")
   quoted_path=$(shell_quote "$remote_path")
   quoted_tmp=$(shell_quote "$remote_tmp")
-  remote_has_gzip=$(remote_capture 'command -v gzip >/dev/null 2>&1 && printf yes || true' 2>/dev/null | last_nonempty_line || true)
 
-  if [[ $remote_has_gzip == yes ]] && command -v gzip >/dev/null 2>&1; then
-    install_command="set -eu
-umask 077
-mkdir -p $quoted_dir
-tmp=$quoted_tmp
-trap 'rm -f \"\$tmp\"' 0 1 2 15
-gzip -dc > \"\$tmp\"
-chmod 0755 \"\$tmp\"
-mv -f \"\$tmp\" $quoted_path
-trap - 0 1 2 15"
-    gzip -c "$host_sync_binary" | remote_ssh --start-services=false --command "$install_command" >/dev/null
+  receive_command=cat
+  if [[ ${preflight_remote_gzip:-no} == yes ]] && command -v gzip >/dev/null 2>&1; then
+    receive_command='gzip -dc'
+  elif ! command -v gzip >/dev/null 2>&1; then
+    warn "gzip not found on the host; using uncompressed Codex transfer fallback"
   else
-    install_command="set -eu
-umask 077
-mkdir -p $quoted_dir
-tmp=$quoted_tmp
-trap 'rm -f \"\$tmp\"' 0 1 2 15
-cat > \"\$tmp\"
-chmod 0755 \"\$tmp\"
-mv -f \"\$tmp\" $quoted_path
-trap - 0 1 2 15"
-    remote_ssh --start-services=false --command "$install_command" <"$host_sync_binary" >/dev/null
+    warn "gzip not found in DevPod; using uncompressed Codex transfer fallback"
   fi
 
-  remote_hash=$(remote_file_sha256 "$remote_path" 2>/dev/null || true)
+  install_command="set -eu
+umask 077
+mkdir -p $quoted_dir
+tmp=$quoted_tmp
+trap 'rm -f \"\$tmp\"' 0 1 2 15
+$receive_command > \"\$tmp\"
+chmod 0755 \"\$tmp\"
+installed=$quoted_path
+mv -f \"\$tmp\" \"\$installed\"
+trap - 0 1 2 15
+
+if command -v sha256sum >/dev/null 2>&1; then
+  installed_hash=\$(sha256sum \"\$installed\" | awk '{print \$1}')
+elif command -v shasum >/dev/null 2>&1; then
+  installed_hash=\$(shasum -a 256 \"\$installed\" | awk '{print \$1}')
+else
+  installed_hash=
+fi
+
+installed_version=
+if \"\$installed\" --help 2>&1 | grep -q -e '--remote' &&
+   \"\$installed\" exec-server --help 2>&1 | grep -q -e '--listen'; then
+  version_output=\$(\"\$installed\" --version 2>&1 || true)
+  installed_version=\$(printf '%s\\n' \"\$version_output\" | sed '/^[[:space:]]*\$/d' | tail -n 1 | tr -d '\\r')
+fi
+
+printf '__CODEX_DEVPOD_INSTALLED_HASH__%s\\n' \"\$installed_hash\"
+printf '__CODEX_DEVPOD_INSTALLED_VERSION__%s\\n' \"\$installed_version\""
+
+  if [[ $receive_command == 'gzip -dc' ]]; then
+    if ! install_output=$(gzip -c "$host_sync_binary" | remote_ssh --start-services=false --command "$install_command"); then
+      warn "failed to cache the host Codex binary inside DevPod"
+      return 1
+    fi
+  else
+    if ! install_output=$(remote_ssh --start-services=false --command "$install_command" <"$host_sync_binary"); then
+      warn "failed to cache the host Codex binary inside DevPod"
+      return 1
+    fi
+  fi
+
+  remote_hash=$(tagged_value "$install_output" '__CODEX_DEVPOD_INSTALLED_HASH__')
   if [[ $remote_hash != "$host_hash" ]]; then
-    log "remote Codex checksum verification failed"
+    warn "remote Codex checksum verification failed"
     return 1
   fi
-  installed_version=$(remote_codex_version "$remote_path" 2>/dev/null || true)
+  installed_version=$(tagged_value "$install_output" '__CODEX_DEVPOD_INSTALLED_VERSION__')
   if [[ $installed_version != "$host_version" ]]; then
-    log "the synchronized Codex binary cannot run inside this container"
+    warn "the synchronized Codex binary cannot run inside this container"
     return 1
   fi
 
@@ -822,45 +895,72 @@ trap - 0 1 2 15"
 if [[ -z $remote_workdir && $workspace_was_inferred == 1 ]]; then
   log "reading the DevPod working directory from $local_devcontainer_config"
   if ! local_workdir_candidate=$(devcontainer_workdir_candidate "$local_devcontainer_config" "$local_project_root"); then
-    log "warning: could not determine an absolute workspaceFolder from the devcontainer configuration"
-    log "warning: pass --workdir /absolute/path"
+    warn "could not determine an absolute workspaceFolder from the devcontainer configuration"
+    warn "pass --workdir /absolute/path"
     exit 1
   fi
-  if ! remote_workdir=$(verify_remote_workdir "$local_workdir_candidate"); then
-    log "warning: DevPod could not verify $local_workdir_candidate for $local_project_root"
-    log "warning: ensure the DevPod workspace exists, or pass WORKSPACE and --workdir explicitly"
-    exit 1
-  fi
+  remote_workdir=$local_workdir_candidate
 fi
 
 if [[ -z $remote_workdir ]]; then
   log "detecting the DevPod working directory"
-  if ! remote_workdir=$(detect_remote_workdir); then
-    log "warning: could not detect the working directory through the DevPod SSH alias"
-    log "warning: pass --workdir /absolute/path or set CODEX_DEVPOD_WORKDIR"
+  if ! remote_workdir=$(detect_remote_workdir_candidate); then
+    warn "could not detect the working directory through the DevPod SSH alias"
+    warn "pass --workdir /absolute/path or set CODEX_DEVPOD_WORKDIR"
     exit 1
   fi
 fi
 [[ $remote_workdir == /* ]] || die "the DevPod working directory must be an absolute path"
 validate_single_line "remote workdir" "$remote_workdir"
 
-remote_cache=$(detect_remote_cache) || die "could not determine a writable cache directory in DevPod"
+log "checking DevPod (first setup can take some time)"
+log "checks: pwd; cache path; uname; command -v codex; codex --version; SHA-256 when syncing"
+preflight_started=$SECONDS
+if ! preflight_output=$(remote_preflight "$remote_workdir"); then
+  warn "DevPod could not verify $remote_workdir for $workspace"
+  warn "ensure the DevPod workspace exists, or pass WORKSPACE and --workdir explicitly"
+  exit 1
+fi
+debug "DevPod checks completed in $((SECONDS - preflight_started))s"
+
+verified_remote_workdir=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_WORKDIR__')
+[[ $verified_remote_workdir == /* ]] || die "DevPod returned an invalid working directory"
+validate_single_line "verified remote workdir" "$verified_remote_workdir"
+remote_workdir=$verified_remote_workdir
+
+remote_cache=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHE__')
 [[ $remote_cache == /* ]] || die "the DevPod cache directory must be an absolute path"
 validate_single_line "remote cache directory" "$remote_cache"
 remote_state_dir="$remote_cache/codex-devpod/state"
+
+preflight_remote_os=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_OS__')
+preflight_remote_arch=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_ARCH__')
+preflight_remote_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CODEX__')
+preflight_remote_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CODEX_VERSION__')
+preflight_remote_sha256=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_SHA256__')
+preflight_remote_gzip=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_GZIP__')
+preflight_cached_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED_HASH__')
+preflight_cached_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED_VERSION__')
+
+validate_single_line "remote OS" "$preflight_remote_os"
+validate_single_line "remote architecture" "$preflight_remote_arch"
+validate_single_line "remote Codex path" "$preflight_remote_codex"
+validate_single_line "remote Codex version" "$preflight_remote_version"
+validate_single_line "cached Codex checksum" "$preflight_cached_hash"
+validate_single_line "cached Codex version" "$preflight_cached_version"
 
 remote_codex=""
 remote_version=""
 
 if [[ -n $requested_remote_codex ]]; then
-  remote_codex=$(resolve_remote_codex "$requested_remote_codex") || die "remote Codex executable was not found: $requested_remote_codex"
-  remote_version=$(remote_codex_version "$remote_codex") || die "remote Codex lacks --remote or exec-server support"
+  [[ -n $preflight_remote_codex ]] || die "remote Codex executable was not found: $requested_remote_codex"
+  [[ -n $preflight_remote_version ]] || die "remote Codex lacks --remote or exec-server support"
+  remote_codex=$preflight_remote_codex
+  remote_version=$preflight_remote_version
   debug "using requested remote Codex: $remote_codex ($remote_version)"
 else
-  discovered_remote_codex=$(resolve_remote_codex codex 2>/dev/null || true)
-  if [[ -n $discovered_remote_codex ]]; then
-    remote_version=$(remote_codex_version "$discovered_remote_codex" 2>/dev/null || true)
-  fi
+  discovered_remote_codex=$preflight_remote_codex
+  remote_version=$preflight_remote_version
 
   if [[ $sync_mode == never ]]; then
     [[ -n $remote_version ]] || die "compatible Codex was not found in DevPod; install it or remove --sync=never"
@@ -868,17 +968,15 @@ else
   elif [[ $sync_mode == auto && -n $remote_version && $remote_version == "$host_version" ]]; then
     remote_codex=$discovered_remote_codex
   else
-    remote_platform=$(detect_remote_platform) || die "could not detect the DevPod platform"
-    remote_os=$(printf '%s\n' "$remote_platform" | sed -n '1p')
-    remote_arch=$(printf '%s\n' "$remote_platform" | sed -n '2p')
+    [[ -n $preflight_remote_os && -n $preflight_remote_arch ]] || die "could not detect the DevPod platform"
 
-    if sync_host_codex "$remote_os" "$remote_arch"; then
+    if sync_host_codex "$preflight_remote_os" "$preflight_remote_arch"; then
       remote_codex=$SYNCED_REMOTE_CODEX
       remote_version=$host_version
     elif [[ $sync_mode == always ]]; then
       die "could not synchronize the host Codex binary; use --remote-codex with a compatible container executable"
     elif [[ -n $remote_version ]]; then
-      log "warning: host is $host_version but DevPod is $remote_version; continuing with the container executable"
+      warn "host is $host_version but DevPod is $remote_version; continuing with the container executable"
       remote_codex=$discovered_remote_codex
     else
       die "compatible Codex was not found in DevPod and the host binary is not portable to it; install Codex in the container or set CODEX_DEVPOD_REMOTE_CODEX"
@@ -906,6 +1004,23 @@ if [[ -n $remote_exec_port ]]; then
   validate_port CODEX_DEVPOD_REMOTE_EXEC_PORT "$remote_exec_port"
 fi
 
+tcp_probe=nc
+if ! command -v nc >/dev/null 2>&1; then
+  tcp_probe=bash
+  warn "nc not found; using Bash /dev/tcp fallback for local port checks"
+fi
+
+if [[ -z $local_exec_port || -z $local_app_port ]]; then
+  if command -v python3 >/dev/null 2>&1; then
+    local_port_picker=python3
+  elif command -v python >/dev/null 2>&1; then
+    local_port_picker=python
+  else
+    local_port_picker=random
+    warn "python3/python not found; using random high-port probing fallback"
+  fi
+fi
+
 runtime_dir=$(mktemp -d "${TMPDIR:-/tmp}/codex-devpod.XXXXXX") || die "could not create a runtime directory"
 tunnel_log="$runtime_dir/devpod-tunnel.log"
 app_log="$runtime_dir/app-server.log"
@@ -916,6 +1031,7 @@ app_pid=""
 if command -v openssl >/dev/null 2>&1; then
   app_token=$(openssl rand -hex 32)
 else
+  warn "openssl not found; using /dev/urandom with od fallback for token generation"
   app_token=$(LC_ALL=C od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
 fi
 [[ $app_token =~ ^[0-9a-fA-F]{64}$ ]] || die "could not generate an app-server authentication token"

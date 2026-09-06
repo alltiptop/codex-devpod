@@ -32,6 +32,20 @@ assert_not_contains() {
   fi
 }
 
+devpod_call_count() {
+  awk '$1 == "devpod" { count++ } END { print count + 0 }' "$devpod_log"
+}
+
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    fail "neither sha256sum nor shasum is available"
+  fi
+}
+
 free_port() {
   python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
 }
@@ -52,9 +66,12 @@ fi
 
 mkdir -p "$test_root/bin"
 listener="$test_root/listener.py"
+pty_capture="$test_root/capture-failed-pty.py"
+no_tty_capture="$test_root/capture-no-tty.py"
 codex_log="$test_root/codex.log"
 devpod_log="$test_root/devpod.log"
 ssh_log="$test_root/ssh.log"
+startup_log="$test_root/startup.log"
 
 cat >"$listener" <<'PY'
 import socket
@@ -67,6 +84,69 @@ server.listen()
 while True:
     connection, _ = server.accept()
     connection.close()
+PY
+
+cat >"$no_tty_capture" <<'PY'
+import subprocess
+import sys
+
+answer, output_path, *command = sys.argv[1:]
+with open(output_path, "wb") as output:
+    result = subprocess.run(
+        command,
+        input=(answer + "\n").encode(),
+        stdout=output,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+raise SystemExit(result.returncode)
+PY
+
+cat >"$pty_capture" <<'PY'
+import errno
+import os
+import pty
+import subprocess
+import sys
+
+output_path, cwd, *command = sys.argv[1:]
+master, slave = pty.openpty()
+environment = os.environ.copy()
+environment["TERM"] = "xterm-256color"
+
+try:
+    process = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True,
+    )
+finally:
+    os.close(slave)
+
+chunks = []
+while True:
+    try:
+        chunk = os.read(master, 4096)
+    except OSError as error:
+        if error.errno == errno.EIO:
+            break
+        raise
+    if not chunk:
+        break
+    chunks.append(chunk)
+
+os.close(master)
+status = process.wait()
+with open(output_path, "wb") as output:
+    output.write(b"".join(chunks))
+
+if status == 0:
+    raise SystemExit("expected the PTY command to fail")
 PY
 
 cat >"$test_root/bin/codex" <<'MOCK_CODEX'
@@ -111,7 +191,7 @@ case "${1:-}" in
       esac
     done
     port=${listen##*:}
-    exec python3 "$MOCK_LISTENER" "$port"
+    exec "${MOCK_PYTHON:-python3}" "$MOCK_LISTENER" "$port"
     ;;
   --remote)
     exit 0
@@ -160,7 +240,40 @@ while (($# > 0)); do
   esac
 done
 
+if [[ -n $command_string ]]; then
+  printf '%s\n' "$command_string" | /bin/sh -n
+fi
+
+if [[ ${MOCK_EXECUTE_PREFLIGHT:-0} == 1 && $command_string == *'__CODEX_DEVPOD_PREFLIGHT_WORKDIR__'* ]]; then
+  (cd "$workdir" && /bin/sh -c "$command_string")
+  exit
+fi
+
 case "$command_string" in
+  *'__CODEX_DEVPOD_PREFLIGHT_WORKDIR__'*)
+    remote_version=${MOCK_REMOTE_CODEX_VERSION:-codex-cli 9.9.9}
+    cached_hash=${MOCK_CACHED_CODEX_HASH:-}
+    cached_version=${MOCK_CACHED_CODEX_VERSION:-}
+    printf '__CODEX_DEVPOD_PREFLIGHT_WORKDIR__%s\n' "$workdir"
+    printf '%s\n' '__CODEX_DEVPOD_PREFLIGHT_CACHE__/tmp/mock-codex-devpod-cache'
+    printf '__CODEX_DEVPOD_PREFLIGHT_OS__%s\n' "${MOCK_REMOTE_OS:-$(uname -s)}"
+    printf '__CODEX_DEVPOD_PREFLIGHT_ARCH__%s\n' "${MOCK_REMOTE_ARCH:-$(uname -m)}"
+    printf '%s\n' '__CODEX_DEVPOD_PREFLIGHT_CODEX__/remote/bin/codex'
+    printf '__CODEX_DEVPOD_PREFLIGHT_CODEX_VERSION__%s\n' "$remote_version"
+    printf '__CODEX_DEVPOD_PREFLIGHT_SHA256__%s\n' "${MOCK_REMOTE_SHA256:-yes}"
+    printf '__CODEX_DEVPOD_PREFLIGHT_GZIP__%s\n' "${MOCK_REMOTE_GZIP:-yes}"
+    if [[ -n $cached_hash ]]; then
+      printf '__CODEX_DEVPOD_PREFLIGHT_CACHED_HASH__%s\n' "$cached_hash"
+    fi
+    if [[ -n $cached_version ]]; then
+      printf '__CODEX_DEVPOD_PREFLIGHT_CACHED_VERSION__%s\n' "$cached_version"
+    fi
+    ;;
+  *'__CODEX_DEVPOD_INSTALLED_HASH__'*)
+    cat >/dev/null
+    printf '__CODEX_DEVPOD_INSTALLED_HASH__%s\n' "${MOCK_INSTALLED_HASH:-}"
+    printf '__CODEX_DEVPOD_INSTALLED_VERSION__%s\n' "${MOCK_INSTALLED_VERSION:-}"
+    ;;
   *'__CODEX_DEVPOD_WORKDIR__'*)
     printf '__CODEX_DEVPOD_WORKDIR__%s\n' "$workdir"
     ;;
@@ -175,7 +288,7 @@ case "$command_string" in
     ;;
   *'exec-server --listen'*)
     local_port=${forward%%:*}
-    exec python3 "$MOCK_LISTENER" "$local_port"
+    exec "${MOCK_PYTHON:-python3}" "$MOCK_LISTENER" "$local_port"
     ;;
   *)
     printf 'mock devpod received an unexpected command: %s\n' "$command_string" >&2
@@ -243,7 +356,13 @@ CODEX_DEVPOD_LOCAL_EXEC_PORT="$local_exec_port" \
 CODEX_DEVPOD_LOCAL_APP_PORT="$local_app_port" \
 CODEX_DEVPOD_REMOTE_EXEC_PORT="$remote_exec_port" \
 CODEX_DEVPOD_TIMEOUT=5 \
-"$subject" demo-workspace -- --model test-model
+"$subject" demo-workspace -- --model test-model 2>"$startup_log"
+
+assert_contains "$startup_log" 'checking DevPod (first setup can take some time)'
+assert_contains "$startup_log" 'checks: pwd; cache path; uname; command -v codex; codex --version; SHA-256 when syncing'
+ansi_escape=$(printf '\033')
+assert_not_contains "$startup_log" "$ansi_escape"
+[[ $(devpod_call_count) == 2 ]] || fail "warm startup used more than one preflight DevPod connection"
 
 assert_contains "$devpod_log" '--context'
 assert_contains "$devpod_log" 'test-context'
@@ -271,6 +390,37 @@ assert_contains "$codex_log" '/workspace'
 assert_contains "$codex_log" '--model'
 assert_contains "$codex_log" 'test-model'
 
+executed_workdir="$test_root/executed-workspace"
+executed_home="$test_root/executed-home"
+mkdir -p "$executed_workdir" "$executed_home"
+executed_exec_port=$(free_port)
+executed_app_port=$(free_port)
+while [[ $executed_app_port == "$executed_exec_port" ]]; do
+  executed_app_port=$(free_port)
+done
+executed_remote_port=$(free_port)
+devpod_calls_before=$(devpod_call_count)
+
+PATH="$test_root/bin:$PATH" \
+HOME="$executed_home" \
+XDG_CACHE_HOME= \
+MOCK_CODEX_LOG="$codex_log" \
+MOCK_DEVPOD_LOG="$devpod_log" \
+MOCK_SSH_LOG="$ssh_log" \
+MOCK_LISTENER="$listener" \
+MOCK_EXECUTE_PREFLIGHT=1 \
+CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
+CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
+CODEX_DEVPOD_REMOTE_CODEX="$test_root/bin/codex" \
+CODEX_DEVPOD_LOCAL_EXEC_PORT="$executed_exec_port" \
+CODEX_DEVPOD_LOCAL_APP_PORT="$executed_app_port" \
+CODEX_DEVPOD_REMOTE_EXEC_PORT="$executed_remote_port" \
+CODEX_DEVPOD_TIMEOUT=5 \
+"$subject" --workdir "$executed_workdir" demo-workspace -- --model executed-preflight
+
+[[ $(devpod_call_count) == $((devpod_calls_before + 2)) ]] || fail "executed POSIX preflight used extra DevPod connections"
+assert_contains "$codex_log" 'executed-preflight'
+
 local_project="$test_root/local-project"
 mkdir -p "$local_project/.devcontainer" "$local_project/src/nested"
 cat >"$local_project/.devcontainer/devcontainer.json" <<'JSONC'
@@ -288,6 +438,7 @@ while [[ $inferred_app_port == "$inferred_exec_port" ]]; do
 done
 inferred_remote_port=$(free_port)
 ssh_lines_before=$(wc -l <"$ssh_log")
+devpod_calls_before=$(devpod_call_count)
 
 (
   cd "$local_project/src/nested"
@@ -311,6 +462,111 @@ assert_contains "$devpod_log" '/workspaces/local-project'
 assert_contains "$codex_log" '/workspaces/local-project'
 assert_contains "$codex_log" 'inferred-model'
 [[ $(wc -l <"$ssh_log") == "$ssh_lines_before" ]] || fail "local devcontainer discovery unexpectedly used an SSH alias"
+[[ $(devpod_call_count) == $((devpod_calls_before + 2)) ]] || fail "inferred warm startup used more than one preflight DevPod connection"
+
+sync_binary="$test_root/mock-native-codex"
+printf '\177ELFmock-codex-binary\n' >"$sync_binary"
+chmod 0755 "$sync_binary"
+sync_hash=$(file_sha256 "$sync_binary")
+
+cached_exec_port=$(free_port)
+cached_app_port=$(free_port)
+while [[ $cached_app_port == "$cached_exec_port" ]]; do
+  cached_app_port=$(free_port)
+done
+cached_remote_port=$(free_port)
+cached_log="$test_root/cached-startup.log"
+devpod_calls_before=$(devpod_call_count)
+
+PATH="$test_root/bin:$PATH" \
+MOCK_CODEX_LOG="$codex_log" \
+MOCK_DEVPOD_LOG="$devpod_log" \
+MOCK_SSH_LOG="$ssh_log" \
+MOCK_LISTENER="$listener" \
+MOCK_REMOTE_CODEX_VERSION='codex-cli 8.8.8' \
+MOCK_CACHED_CODEX_HASH="$sync_hash" \
+MOCK_CACHED_CODEX_VERSION='codex-cli 9.9.9' \
+CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
+CODEX_DEVPOD_HOST_BINARY="$sync_binary" \
+CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
+CODEX_DEVPOD_LOCAL_EXEC_PORT="$cached_exec_port" \
+CODEX_DEVPOD_LOCAL_APP_PORT="$cached_app_port" \
+CODEX_DEVPOD_REMOTE_EXEC_PORT="$cached_remote_port" \
+CODEX_DEVPOD_TIMEOUT=5 \
+"$subject" --debug --workdir /workspace demo-workspace -- --model cached-model 2>"$cached_log"
+
+[[ $(devpod_call_count) == $((devpod_calls_before + 2)) ]] || fail "cached synchronized Codex used extra DevPod connections"
+assert_contains "$cached_log" 'debug: using cached host Codex binary'
+assert_not_contains "$cached_log" 'caching codex-cli'
+
+cold_exec_port=$(free_port)
+cold_app_port=$(free_port)
+while [[ $cold_app_port == "$cold_exec_port" ]]; do
+  cold_app_port=$(free_port)
+done
+cold_remote_port=$(free_port)
+cold_log="$test_root/cold-startup.log"
+devpod_calls_before=$(devpod_call_count)
+
+PATH="$test_root/bin:$PATH" \
+MOCK_CODEX_LOG="$codex_log" \
+MOCK_DEVPOD_LOG="$devpod_log" \
+MOCK_SSH_LOG="$ssh_log" \
+MOCK_LISTENER="$listener" \
+MOCK_REMOTE_CODEX_VERSION='codex-cli 8.8.8' \
+MOCK_REMOTE_GZIP=no \
+MOCK_INSTALLED_HASH="$sync_hash" \
+MOCK_INSTALLED_VERSION='codex-cli 9.9.9' \
+OPENAI_API_KEY="$secret_value" \
+CODEX_API_KEY="$secret_value" \
+CODEX_ACCESS_TOKEN="$secret_value" \
+CODEX_REMOTE_TOKEN="$secret_value" \
+OPENAI_IDENTITY_TOKEN_FILE="$secret_value" \
+OPENAI_FEDERATION_RULE_ID="$secret_value" \
+CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
+CODEX_DEVPOD_HOST_BINARY="$sync_binary" \
+CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
+CODEX_DEVPOD_LOCAL_EXEC_PORT="$cold_exec_port" \
+CODEX_DEVPOD_LOCAL_APP_PORT="$cold_app_port" \
+CODEX_DEVPOD_REMOTE_EXEC_PORT="$cold_remote_port" \
+CODEX_DEVPOD_TIMEOUT=5 \
+"$subject" --workdir /workspace demo-workspace -- --model cold-model 2>"$cold_log"
+
+[[ $(devpod_call_count) == $((devpod_calls_before + 3)) ]] || fail "first Codex setup used unexpected extra DevPod connections"
+assert_contains "$cold_log" 'caching codex-cli 9.9.9 inside DevPod; this can take some time'
+assert_contains "$cold_log" 'setup: mkdir; gzip/cat; chmod; mv; SHA-256; codex --version'
+assert_contains "$cold_log" 'warning: gzip not found in DevPod; using uncompressed Codex transfer fallback'
+assert_not_contains "$devpod_log" "$secret_value"
+
+fallback_bin="$test_root/fallback-bin"
+mkdir -p "$fallback_bin"
+for command_name in bash awk grep mktemp od rm rmdir sed sleep tail tr uname; do
+  command_path=$(command -v "$command_name") || fail "required test command was not found: $command_name"
+  ln -s "$command_path" "$fallback_bin/$command_name"
+done
+ln -s "$test_root/bin/codex" "$fallback_bin/codex"
+ln -s "$test_root/bin/devpod" "$fallback_bin/devpod"
+python_executable=$(command -v python3) || fail "python3 is required for tests"
+fallback_log="$test_root/fallback.log"
+
+PATH="$fallback_bin" \
+MOCK_PYTHON="$python_executable" \
+MOCK_CODEX_LOG="$codex_log" \
+MOCK_DEVPOD_LOG="$devpod_log" \
+MOCK_SSH_LOG="$ssh_log" \
+MOCK_LISTENER="$listener" \
+MOCK_REMOTE_CODEX_VERSION='codex-cli 8.8.8' \
+CODEX_DEVPOD_CODEX="$fallback_bin/codex" \
+CODEX_DEVPOD_HOST_BINARY="$sync_binary" \
+CODEX_DEVPOD_DEVPOD="$fallback_bin/devpod" \
+CODEX_DEVPOD_TIMEOUT=5 \
+"$subject" --workdir /workspace demo-workspace -- --model fallback-model 2>"$fallback_log"
+
+assert_contains "$fallback_log" 'warning: python3/python not found; using random high-port probing fallback'
+assert_contains "$fallback_log" 'warning: nc not found; using Bash /dev/tcp fallback for local port checks'
+assert_contains "$fallback_log" 'warning: openssl not found; using /dev/urandom with od fallback for token generation'
+assert_contains "$fallback_log" 'warning: sha256sum/shasum not found; skipping host Codex synchronization'
+assert_not_contains "$fallback_log" "$ansi_escape"
 
 no_devcontainer="$test_root/no-devcontainer"
 mkdir -p "$no_devcontainer"
@@ -320,6 +576,24 @@ if (cd "$no_devcontainer" && "$subject" > /dev/null 2>"$no_devcontainer_warning"
 fi
 assert_contains "$no_devcontainer_warning" 'warning: no devcontainer configuration found'
 assert_contains "$no_devcontainer_warning" 'pass WORKSPACE explicitly'
+assert_not_contains "$no_devcontainer_warning" "$ansi_escape"
+
+ansi_blue="${ansi_escape}[34m"
+ansi_orange="${ansi_escape}[38;5;208m"
+ansi_red="${ansi_escape}[31m"
+ansi_reset="${ansi_escape}[0m"
+color_warning_log="$test_root/color-warning.log"
+color_error_log="$test_root/color-error.log"
+no_color_log="$test_root/no-color.log"
+
+NO_COLOR= python3 "$pty_capture" "$color_warning_log" "$no_devcontainer" "$subject"
+assert_contains "$color_warning_log" "${ansi_blue}codex-devpod:${ansi_reset} ${ansi_orange}warning:"
+
+NO_COLOR= python3 "$pty_capture" "$color_error_log" "$project_root" "$subject" --sync invalid demo
+assert_contains "$color_error_log" "${ansi_blue}codex-devpod:${ansi_reset} ${ansi_red}error:"
+
+NO_COLOR=1 python3 "$pty_capture" "$no_color_log" "$no_devcontainer" "$subject"
+assert_not_contains "$no_color_log" "$ansi_escape"
 
 warning_log="$test_root/workdir-warning.log"
 if PATH="$test_root/bin:$PATH" \
@@ -335,8 +609,27 @@ assert_contains "$warning_log" 'warning: could not detect the working directory'
 assert_contains "$warning_log" '--workdir /absolute/path'
 
 install_dir="$test_root/install-bin"
-CODEX_DEVPOD_INSTALL_DIR="$install_dir" "$installer" >/dev/null
+install_log="$test_root/install.log"
+CODEX_DEVPOD_INSTALL_DIR="$install_dir" python3 "$no_tty_capture" y "$install_log" "$installer"
+assert_contains "$install_log" "codex-devpod is not installed at $install_dir/codex-devpod and will be installed."
+assert_contains "$install_log" 'Continue? [y/N]'
+assert_contains "$install_log" "Installed $install_dir/codex-devpod"
 [[ -x $install_dir/codex-devpod ]] || fail "installer did not create an executable"
+
+update_log="$test_root/update.log"
+CODEX_DEVPOD_INSTALL_DIR="$install_dir" python3 "$no_tty_capture" y "$update_log" "$installer"
+assert_contains "$update_log" "codex-devpod is already installed at $install_dir/codex-devpod and will be updated."
+assert_contains "$update_log" 'Continue? [y/N]'
+assert_contains "$update_log" "Updated $install_dir/codex-devpod"
+
+declined_install_dir="$test_root/declined-install-bin"
+declined_install_log="$test_root/declined-install.log"
+CODEX_DEVPOD_INSTALL_DIR="$declined_install_dir" python3 "$no_tty_capture" n "$declined_install_log" "$installer"
+assert_contains "$declined_install_log" "codex-devpod is not installed at $declined_install_dir/codex-devpod and will be installed."
+assert_contains "$declined_install_log" 'Continue? [y/N]'
+assert_contains "$declined_install_log" 'Cancelled.'
+[[ ! -e $declined_install_dir ]] || fail "installer created the destination after declining confirmation"
+
 CODEX_DEVPOD_INSTALL_DIR="$install_dir" "$installer" --uninstall >/dev/null
 [[ ! -e $install_dir/codex-devpod ]] || fail "uninstaller did not remove the executable"
 

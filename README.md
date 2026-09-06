@@ -65,12 +65,16 @@ Conditional and optional dependencies:
 | `gzip` on both sides | Compressing a synchronized Codex binary | Uncompressed transfer |
 | `install` | Copying the wrapper during installation | `cp` plus `chmod` |
 
+At runtime, the wrapper prints a warning whenever a missing optional dependency
+causes it to use a fallback.
+
 Docker and Podman are not direct dependencies of this wrapper; DevPod uses the
 runtime required by its configured provider. `jq` and Node.js are not required.
 Git is only needed for the clone-based installation example, not at runtime.
 
-Running `tests/test.sh` requires Bash and Python 3. DevPod and Codex are mocked
-by the test suite, and Docker/Podman are not needed for the normal tests.
+Running `tests/test.sh` requires Bash, Python 3, and either `sha256sum` or
+`shasum`. DevPod and Codex are mocked by the test suite, and Docker/Podman are
+not needed for the normal tests.
 
 ## Install
 
@@ -81,6 +85,10 @@ git clone https://github.com/YOUR-NAME/codex-devpod.git
 cd codex-devpod
 ./install.sh
 ```
+
+Before writing anything, the installer reports whether `codex-devpod` will be
+installed or updated and always asks `Continue? [y/N]`. Only `y` or `yes`
+continues; any other answer cancels the operation.
 
 Sign in once on the host:
 
@@ -124,6 +132,15 @@ An explicit workspace can be a DevPod name or folder accepted by `devpod ssh`.
 Wrapper options go before it; remaining arguments are passed to the Codex TUI.
 Use `--` before Codex arguments when omitting `WORKSPACE`.
 
+Before connecting, the wrapper prints a short list of its remote checks. They
+run together in one DevPod SSH command on normal startup. The first setup, or
+the first run after a host Codex update, can take some time while the executable
+is checksummed and cached; the transfer steps are shown in the console.
+
+In an interactive terminal, the `codex-devpod:` prefix is blue, warnings are
+orange, and errors are red. Redirected output and CI logs contain no ANSI color
+codes. Set `NO_COLOR=1` to disable colors explicitly.
+
 Codex subcommands are forwarded too. Use `resume SESSION_ID` to continue a
 session in the selected devcontainer; `codex-devpod -- resume SESSION_ID` uses
 the locally detected workspace. Prefer an explicit ID over `--last` when several
@@ -132,10 +149,11 @@ workspaces share a path such as `/workspace`. See the official
 
 For an explicitly named workspace, the remote working directory is read from
 the effective configuration of the DevPod-generated `WORKSPACE.devpod` SSH
-alias. Both discovery paths verify the directory with a short DevPod command
-under the configured container user. The probe does not use root or start
-configured DevPod services. If the alias is unavailable (for example, when
-passing a folder instead of a workspace name), specify `--workdir` explicitly.
+alias. The selected directory is verified as part of the combined preflight
+command under the configured container user. The probe does not use root or
+start configured DevPod services. If the alias is unavailable (for example,
+when passing a folder instead of a workspace name), specify `--workdir`
+explicitly.
 
 The wrapper uses a compatible Codex already in the container when possible. On
 matching host and container platforms, it can cache the standalone host binary

@@ -21,6 +21,26 @@ Environment:
 EOF
 }
 
+confirm_install() {
+  answer=
+
+  if ( : </dev/tty ) 2>/dev/null; then
+    printf '%s' 'Continue? [y/N] ' >/dev/tty
+    IFS= read -r answer </dev/tty || answer=
+  else
+    printf '%s' 'Continue? [y/N] ' >&2
+    IFS= read -r answer || answer=
+  fi
+
+  case "$answer" in
+    y | Y | yes | Yes | YES) return 0 ;;
+    *)
+      printf '%s\n' 'Cancelled.'
+      return 1
+      ;;
+  esac
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dir)
@@ -71,6 +91,16 @@ fi
   exit 1
 }
 
+install_result=Installed
+if [ -e "$target" ] || [ -L "$target" ]; then
+  printf '%s is already installed at %s and will be updated.\n' "$program_name" "$target"
+  install_result=Updated
+else
+  printf '%s is not installed at %s and will be installed.\n' "$program_name" "$target"
+fi
+
+confirm_install || exit 0
+
 mkdir -p -- "$install_dir"
 if command -v install >/dev/null 2>&1; then
   install -m 0755 "$source_file" "$target"
@@ -79,7 +109,7 @@ else
   chmod 0755 "$target"
 fi
 
-printf 'Installed %s\n' "$target"
+printf '%s %s\n' "$install_result" "$target"
 case ":${PATH:-}:" in
   *":$install_dir:"*) ;;
   *) printf 'Add %s to PATH, then run %s from a project with .devcontainer, or pass WORKSPACE.\n' "$install_dir" "$program_name" ;;
