@@ -19,6 +19,9 @@ host Codex TUI -> authenticated host app-server -> SSH -> DevPod exec-server
 This mirrors a remote-editor setup: the UI and credentials stay on the trusted
 host, while repository reads, writes, and commands happen inside the
 devcontainer. It does not modify `.devcontainer` files or DevPod contexts.
+Codex keeps its normal built-in tool surface and permission settings; the
+DevPod `exec-server` performs filesystem and terminal operations as the
+configured container user.
 
 > Codex app-server, exec-server, and their WebSocket transport are currently
 > experimental. See the official [Codex App Server documentation](https://learn.chatgpt.com/docs/app-server).
@@ -45,7 +48,7 @@ Required on the host:
   workspace already configured.
 - An authenticated `codex` CLI with `--remote`, `app-server`, and `exec-server`
   support. The wrapper checks these capabilities before connecting.
-- Standard Unix utilities: `awk`, `sed`, `tail`, `tr`, `mktemp`, `uname`, and
+- Standard Unix utilities: `awk`, `sed`, `tail`, `tr`, `ln`, `mkdir`, `mktemp`, `uname`, and
   basic file/process commands normally supplied by macOS, GNU coreutils, or
   BusyBox.
 
@@ -206,6 +209,9 @@ Run `codex-devpod --help` for the CLI options. Uninstall with
 
 - The host app-server listens only on `127.0.0.1`, requires a per-run random
   token, and is not reverse-forwarded into the container.
+- A temporary Codex-home view keeps host configuration and tools available while
+  selecting DevPod for built-in filesystem and terminal execution; the host
+  `environments.toml` is not modified.
 - Codex credentials and SSH/GPG agents are not forwarded; remote processes use
   a dedicated credential-free `CODEX_HOME`.
 - The wrapper does not request root; commands run as DevPod's configured

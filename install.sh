@@ -3,7 +3,7 @@
 set -eu
 
 program_name=codex-devpod
-program_version=0.1.0
+program_version=0.1.1
 repository=alltiptop/codex-devpod
 release_tag="v$program_version"
 remote_source_url="https://raw.githubusercontent.com/$repository/$release_tag/bin/$program_name"

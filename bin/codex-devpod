@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly PROGRAM_NAME="codex-devpod"
-readonly PROGRAM_VERSION="0.1.0"
+readonly PROGRAM_VERSION="0.1.1"
 readonly ANSI_RESET=$'\033[0m'
 readonly ANSI_BLUE=$'\033[34m'
 readonly ANSI_ORANGE=$'\033[38;5;208m'
@@ -112,6 +112,14 @@ shell_quote() {
   local value=${1-}
   value=${value//\'/\'"\'"\'}
   printf "'%s'" "$value"
+}
+
+toml_quote() {
+  local value=${1-}
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//$'\t'/\\t}
+  printf '"%s"' "$value"
 }
 
 validate_single_line() {
@@ -595,7 +603,7 @@ host_help=$("$host_codex" --help 2>&1) || die "failed to run host Codex"
 [[ $host_help == *"--remote"* ]] || die "host Codex does not support --remote"
 [[ $host_help == *"--remote-auth-token-env"* ]] || die "host Codex lacks authenticated remote TUI support"
 host_app_help=$("$host_codex" app-server --help 2>&1) || die "host Codex does not support app-server"
-[[ $host_app_help == *"--code-mode-host"* && $host_app_help == *"--listen"* ]] || die "host Codex lacks remote Code Mode support"
+[[ $host_app_help == *"--listen"* ]] || die "host Codex lacks app-server WebSocket support"
 [[ $host_app_help == *"--ws-auth"* && $host_app_help == *"--ws-token-file"* ]] || die "host Codex lacks authenticated app-server support"
 host_exec_help=$("$host_codex" exec-server --help 2>&1) || die "host Codex does not include exec-server"
 [[ $host_exec_help == *"--listen"* ]] || die "host Codex exec-server lacks WebSocket support"
@@ -1021,10 +1029,69 @@ if [[ -z $local_exec_port || -z $local_app_port ]]; then
   fi
 fi
 
+if [[ -n ${CODEX_HOME:-} ]]; then
+  host_codex_home=$CODEX_HOME
+elif [[ -n ${HOME:-} ]]; then
+  host_codex_home=$HOME/.codex
+else
+  die "HOME and CODEX_HOME are both unset"
+fi
+case "$host_codex_home" in
+  /*) ;;
+  *) die "host Codex home must be an absolute path: $host_codex_home" ;;
+esac
+if [[ -e $host_codex_home && ! -d $host_codex_home ]]; then
+  die "host Codex home is not a directory: $host_codex_home"
+fi
+if [[ -d $host_codex_home ]]; then
+  host_codex_home=$(CDPATH= cd -- "$host_codex_home" && pwd -P) || die "could not resolve the host Codex home"
+fi
+validate_single_line "host Codex home" "$host_codex_home"
+host_launch_cwd=$(pwd -P) || die "could not resolve the host working directory"
+validate_single_line "host working directory" "$host_launch_cwd"
+
+app_server_config_args=()
+if [[ -f $host_codex_home/config.toml ]]; then
+  while IFS= read -r mcp_server_key; do
+    [[ -n $mcp_server_key ]] || continue
+    app_server_config_args+=(
+      -c "mcp_servers.${mcp_server_key}.cwd=$(toml_quote "$host_launch_cwd")"
+    )
+  done < <(
+    awk '
+      function emit_server() {
+        if (server_key != "" && has_command && !has_cwd) {
+          print server_key
+        }
+      }
+      /^[[:space:]]*\[/ {
+        emit_server()
+        server_key = ""
+        has_command = 0
+        has_cwd = 0
+        header = $0
+        if (sub(/^[[:space:]]*\[mcp_servers\./, "", header)) {
+          sub(/\][[:space:]]*(#.*)?$/, "", header)
+          if (header !~ /\]/) {
+            server_key = header
+          }
+        }
+      }
+      server_key != "" && /^[[:space:]]*command[[:space:]]*=/ { has_command = 1 }
+      server_key != "" && /^[[:space:]]*cwd[[:space:]]*=/ { has_cwd = 1 }
+      END { emit_server() }
+    ' "$host_codex_home/config.toml"
+  )
+fi
+
 runtime_dir=$(mktemp -d "${TMPDIR:-/tmp}/codex-devpod.XXXXXX") || die "could not create a runtime directory"
+remote_log="$runtime_dir/devpod-exec-server.log"
 tunnel_log="$runtime_dir/devpod-tunnel.log"
 app_log="$runtime_dir/app-server.log"
 app_token_file="$runtime_dir/app-server.token"
+app_codex_home="$runtime_dir/codex-home"
+app_environments_file="$app_codex_home/environments.toml"
+remote_pid=""
 tunnel_pid=""
 app_pid=""
 
@@ -1043,12 +1110,14 @@ cleanup() {
 
   stop_process "$app_pid" 2>/dev/null
   stop_process "$tunnel_pid" 2>/dev/null
+  stop_process "$remote_pid" 2>/dev/null
   rm -f "$app_token_file"
+  rm -rf "$app_codex_home"
 
   if ((keep_logs == 1 || status != 0)); then
     log "runtime logs: $runtime_dir"
   else
-    rm -f "$tunnel_log" "$app_log"
+    rm -f "$remote_log" "$tunnel_log" "$app_log"
     rmdir "$runtime_dir" 2>/dev/null || true
   fi
 
@@ -1060,8 +1129,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-start_tunnel() {
-  local attempt
+start_remote_exec_server() {
   local quoted_codex
   local quoted_state
   local listen_url
@@ -1070,6 +1138,70 @@ start_tunnel() {
 
   quoted_codex=$(shell_quote "$remote_codex")
   quoted_state=$(shell_quote "$remote_state_dir")
+  listen_url="ws://127.0.0.1:$remote_exec_port"
+  command="set -eu
+umask 077
+mkdir -p $quoted_state
+unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN CODEX_REMOTE_TOKEN
+unset OPENAI_IDENTITY_TOKEN_FILE OPENAI_FEDERATION_RULE_ID
+export CODEX_HOME=$quoted_state
+exec $quoted_codex exec-server --listen $(shell_quote "$listen_url")"
+
+  : >"$remote_log"
+  devpod_run ssh \
+    --start-services=false \
+    --agent-forwarding=false \
+    --gpg-agent-forwarding=false \
+    --command "$command" \
+    "$workspace" \
+    </dev/null >"$remote_log" 2>&1 &
+  remote_pid=$!
+
+  deadline=$((SECONDS + ready_timeout))
+  while ((SECONDS < deadline)); do
+    if ! kill -0 "$remote_pid" 2>/dev/null; then
+      return 1
+    fi
+    if grep -F -- "$listen_url" "$remote_log" >/dev/null 2>&1; then
+      debug "exec-server: DevPod:$remote_exec_port"
+      return 0
+    fi
+    sleep 0.1
+  done
+
+  return 1
+}
+
+start_tunnel() {
+  local deadline
+
+  : >"$tunnel_log"
+  devpod_run ssh \
+    --start-services=false \
+    --agent-forwarding=false \
+    --gpg-agent-forwarding=false \
+    --forward-ports "$local_exec_port:$remote_exec_port" \
+    "$workspace" \
+    </dev/null >"$tunnel_log" 2>&1 &
+  tunnel_pid=$!
+
+  deadline=$((SECONDS + ready_timeout))
+  while ((SECONDS < deadline)); do
+    if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+      return 1
+    fi
+    if tcp_is_open "$local_exec_port"; then
+      debug "exec-server tunnel: 127.0.0.1:$local_exec_port -> DevPod:$remote_exec_port"
+      return 0
+    fi
+    sleep 0.1
+  done
+
+  return 1
+}
+
+start_execution_transport() {
+  local attempt
 
   for ((attempt = 1; attempt <= 3; attempt++)); do
     if [[ -z $local_exec_port ]]; then
@@ -1081,40 +1213,14 @@ start_tunnel() {
     validate_port "local exec-server port" "$local_exec_port"
     validate_port "remote exec-server port" "$remote_exec_port"
 
-    listen_url="ws://127.0.0.1:$remote_exec_port"
-    command="set -eu
-umask 077
-mkdir -p $quoted_state
-unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN CODEX_REMOTE_TOKEN
-unset OPENAI_IDENTITY_TOKEN_FILE OPENAI_FEDERATION_RULE_ID
-export CODEX_HOME=$quoted_state
-exec $quoted_codex exec-server --listen $(shell_quote "$listen_url")"
-
-    : >"$tunnel_log"
-    devpod_run ssh \
-      --start-services=false \
-      --agent-forwarding=false \
-      --gpg-agent-forwarding=false \
-      --forward-ports "$local_exec_port:$remote_exec_port" \
-      --command "$command" \
-      "$workspace" \
-      </dev/null >"$tunnel_log" 2>&1 &
-    tunnel_pid=$!
-
-    deadline=$((SECONDS + ready_timeout))
-    while ((SECONDS < deadline)); do
-      if ! kill -0 "$tunnel_pid" 2>/dev/null; then
-        break
-      fi
-      if tcp_is_open "$local_exec_port"; then
-        debug "exec-server tunnel: 127.0.0.1:$local_exec_port -> DevPod:$remote_exec_port"
-        return 0
-      fi
-      sleep 0.1
-    done
+    if start_remote_exec_server && start_tunnel; then
+      return 0
+    fi
 
     stop_process "$tunnel_pid" 2>/dev/null
     tunnel_pid=""
+    stop_process "$remote_pid" 2>/dev/null
+    remote_pid=""
     if [[ -n ${CODEX_DEVPOD_LOCAL_EXEC_PORT:-} || -n ${CODEX_DEVPOD_REMOTE_EXEC_PORT:-} ]]; then
       break
     fi
@@ -1122,6 +1228,7 @@ exec $quoted_codex exec-server --listen $(shell_quote "$listen_url")"
     remote_exec_port=""
   done
 
+  show_log "DevPod exec-server failed" "$remote_log"
   show_log "DevPod tunnel failed" "$tunnel_log"
   return 1
 }
@@ -1129,6 +1236,8 @@ exec $quoted_codex exec-server --listen $(shell_quote "$listen_url")"
 start_app_server() {
   local attempt
   local deadline
+  local name
+  local source
 
   for ((attempt = 1; attempt <= 3; attempt++)); do
     if [[ -z $local_app_port ]]; then
@@ -1142,10 +1251,31 @@ start_app_server() {
       continue
     fi
 
+    rm -rf "$app_codex_home"
+    mkdir -p "$app_codex_home" || return 1
+    for source in \
+      "$host_codex_home"/* \
+      "$host_codex_home"/.[!.]* \
+      "$host_codex_home"/..?*; do
+      [[ -e $source || -L $source ]] || continue
+      name=${source##*/}
+      [[ $name == environments.toml ]] && continue
+      ln -s "$source" "$app_codex_home/$name" || return 1
+    done
+    printf '%s\n' \
+      'default = "remote"' \
+      'include_local = true' \
+      '' \
+      '[[environments]]' \
+      'id = "remote"' \
+      "url = \"ws://127.0.0.1:$local_exec_port\"" \
+      >"$app_environments_file" || return 1
+
     : >"$app_log"
-    "$host_codex" app-server \
+    CODEX_HOME="$app_codex_home" CODEX_EXEC_SERVER_URL="ws://127.0.0.1:$local_exec_port" \
+      "$host_codex" app-server \
+      "${app_server_config_args[@]}" \
       --listen "ws://127.0.0.1:$local_app_port" \
-      --code-mode-host "ws://127.0.0.1:$local_exec_port" \
       --ws-auth capability-token \
       --ws-token-file "$app_token_file" \
       >"$app_log" 2>&1 &
@@ -1176,7 +1306,7 @@ start_app_server() {
 }
 
 log "starting isolated execution in DevPod workspace '$workspace'"
-start_tunnel || die "could not start the DevPod exec-server tunnel"
+start_execution_transport || die "could not start the DevPod exec-server tunnel"
 start_app_server || die "could not start the host app-server"
 
 set +e

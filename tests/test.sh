@@ -57,9 +57,9 @@ if command -v ssh >/dev/null 2>&1; then
   ssh -G -F /dev/null codex-devpod.invalid >/dev/null 2>&1 || fail "host OpenSSH does not support config inspection"
 fi
 
-[[ $($subject --version) == "codex-devpod 0.1.0" ]] || fail "unexpected version output"
+[[ $($subject --version) == "codex-devpod 0.1.1" ]] || fail "unexpected version output"
 installer_version=$(sed -n 's/^program_version=//p' "$installer")
-[[ $installer_version == 0.1.0 ]] || fail "installer version does not match the wrapper version"
+[[ $installer_version == 0.1.1 ]] || fail "installer version does not match the wrapper version"
 $subject --help | grep -F 'Run host-authenticated Codex' >/dev/null || fail "help output is missing"
 
 if $subject --sync invalid demo >/dev/null 2>&1; then
@@ -228,6 +228,8 @@ set -eu
   printf 'codex'
   printf '\t%s' "$@"
   printf '\n'
+  printf 'codex-environment\tCODEX_EXEC_SERVER_URL=%s\tCODEX_HOME=%s\n' \
+    "${CODEX_EXEC_SERVER_URL:-}" "${CODEX_HOME:-}"
 } >>"$MOCK_CODEX_LOG"
 
 case "${1:-}" in
@@ -250,6 +252,50 @@ case "${1:-}" in
       printf '%s\n' '--listen <URL> --code-mode-host <WS_URL> --ws-auth <MODE> --ws-token-file <PATH>'
       exit 0
     fi
+    [[ ${CODEX_EXEC_SERVER_URL:-} == ws://127.0.0.1:* ]] || {
+      printf '%s\n' 'mock app-server requires CODEX_EXEC_SERVER_URL' >&2
+      exit 66
+    }
+    [[ -f ${CODEX_HOME:-}/environments.toml ]] || {
+      printf '%s\n' 'mock app-server requires an environment registry' >&2
+      exit 66
+    }
+    grep -Fx 'default = "remote"' "$CODEX_HOME/environments.toml" >/dev/null || {
+      printf '%s\n' 'mock app-server requires remote as the default environment' >&2
+      exit 66
+    }
+    grep -Fx 'include_local = true' "$CODEX_HOME/environments.toml" >/dev/null || {
+      printf '%s\n' 'mock app-server requires the local environment for host tools' >&2
+      exit 66
+    }
+    grep -Fx "url = \"${CODEX_EXEC_SERVER_URL}\"" \
+      "$CODEX_HOME/environments.toml" >/dev/null || {
+      printf '%s\n' 'mock app-server received the wrong remote environment URL' >&2
+      exit 66
+    }
+    if [[ -n ${MOCK_HOST_CODEX_MARKER:-} && ! -L $CODEX_HOME/$MOCK_HOST_CODEX_MARKER ]]; then
+      printf '%s\n' 'mock app-server cannot see host Codex state' >&2
+      exit 66
+    fi
+    if [[ -n ${MOCK_EXPECT_MCP_CWD:-} ]]; then
+      expected_override="mcp_servers.hosttool.cwd=\"$MOCK_EXPECT_MCP_CWD\""
+      found_override=0
+      for argument in "$@"; do
+        if [[ $argument == "$expected_override" ]]; then
+          found_override=1
+        fi
+      done
+      [[ $found_override == 1 ]] || {
+        printf '%s\n' 'mock app-server did not receive a host cwd for stdio MCP' >&2
+        exit 66
+      }
+    fi
+    for argument in "$@"; do
+      [[ $argument != --code-mode-host ]] || {
+        printf '%s\n' 'exec-server must not be passed as --code-mode-host' >&2
+        exit 67
+      }
+    done
     shift
     listen=''
     while (($# > 0)); do
@@ -315,6 +361,16 @@ if [[ -n $command_string ]]; then
   printf '%s\n' "$command_string" | /bin/sh -n
 fi
 
+if [[ -n $command_string && -n $forward ]]; then
+  printf '%s\n' 'mock devpod refuses a combined command and port-forwarding session' >&2
+  exit 68
+fi
+
+if [[ -n $forward ]]; then
+  local_port=${forward%%:*}
+  exec "${MOCK_PYTHON:-python3}" "$MOCK_LISTENER" "$local_port"
+fi
+
 if [[ ${MOCK_EXECUTE_PREFLIGHT:-0} == 1 && $command_string == *'__CODEX_DEVPOD_PREFLIGHT_WORKDIR__'* ]]; then
   (cd "$workdir" && /bin/sh -c "$command_string")
   exit
@@ -358,8 +414,10 @@ case "$command_string" in
     printf '%s\n' '/remote/bin/codex'
     ;;
   *'exec-server --listen'*)
-    local_port=${forward%%:*}
-    exec "${MOCK_PYTHON:-python3}" "$MOCK_LISTENER" "$local_port"
+    remote_port=${command_string##*ws://127.0.0.1:}
+    remote_port=${remote_port%%\'*}
+    printf 'ws://127.0.0.1:%s\n' "$remote_port"
+    exec "${MOCK_PYTHON:-python3}" "$MOCK_LISTENER" "$remote_port"
     ;;
   *)
     printf 'mock devpod received an unexpected command: %s\n' "$command_string" >&2
@@ -432,13 +490,31 @@ while [[ $local_app_port == "$local_exec_port" ]]; do
   local_app_port=$(free_port)
 done
 remote_exec_port=$(free_port)
+host_codex_home="$test_root/host-codex-home"
+mkdir -p "$host_codex_home"
+: >"$host_codex_home/global-marker"
+cat >"$host_codex_home/config.toml" <<'TOML'
+[mcp_servers.hosttool]
+command = "/bin/true"
+
+[mcp_servers.hosttool_with_cwd]
+command = "/bin/true"
+cwd = "/already/configured"
+
+[mcp_servers.http]
+url = "https://mcp.invalid"
+TOML
+host_launch_cwd=$(pwd -P)
 
 secret_value='must-not-cross-the-devpod-boundary'
 PATH="$test_root/bin:$PATH" \
+CODEX_HOME="$host_codex_home" \
 MOCK_CODEX_LOG="$codex_log" \
 MOCK_DEVPOD_LOG="$devpod_log" \
 MOCK_SSH_LOG="$ssh_log" \
 MOCK_LISTENER="$listener" \
+MOCK_HOST_CODEX_MARKER=global-marker \
+MOCK_EXPECT_MCP_CWD="$host_launch_cwd" \
 OPENAI_API_KEY="$secret_value" \
 CODEX_API_KEY="$secret_value" \
 CODEX_ACCESS_TOKEN="$secret_value" \
@@ -459,7 +535,7 @@ assert_contains "$startup_log" 'checking DevPod (first setup can take some time)
 assert_contains "$startup_log" 'checks: pwd; cache path; uname; command -v codex; codex --version; SHA-256 when syncing'
 ansi_escape=$(printf '\033')
 assert_not_contains "$startup_log" "$ansi_escape"
-[[ $(devpod_call_count) == 2 ]] || fail "warm startup used more than one preflight DevPod connection"
+[[ $(devpod_call_count) == 3 ]] || fail "warm startup did not use separate preflight, exec-server, and tunnel connections"
 
 assert_contains "$devpod_log" '--context'
 assert_contains "$devpod_log" 'test-context'
@@ -486,6 +562,11 @@ assert_contains "$codex_log" '-C'
 assert_contains "$codex_log" '/workspace'
 assert_contains "$codex_log" '--model'
 assert_contains "$codex_log" 'test-model'
+assert_contains "$codex_log" "CODEX_EXEC_SERVER_URL=ws://127.0.0.1:$local_exec_port"
+assert_contains "$codex_log" "mcp_servers.hosttool.cwd=\"$host_launch_cwd\""
+assert_not_contains "$codex_log" 'mcp_servers.hosttool_with_cwd.cwd='
+assert_not_contains "$codex_log" 'mcp_servers.http.cwd='
+assert_not_contains "$codex_log" '--code-mode-host'
 
 executed_workdir="$test_root/executed-workspace"
 executed_home="$test_root/executed-home"
@@ -515,7 +596,7 @@ CODEX_DEVPOD_REMOTE_EXEC_PORT="$executed_remote_port" \
 CODEX_DEVPOD_TIMEOUT=5 \
 "$subject" --workdir "$executed_workdir" demo-workspace -- --model executed-preflight
 
-[[ $(devpod_call_count) == $((devpod_calls_before + 2)) ]] || fail "executed POSIX preflight used extra DevPod connections"
+[[ $(devpod_call_count) == $((devpod_calls_before + 3)) ]] || fail "executed POSIX preflight used unexpected DevPod connections"
 assert_contains "$codex_log" 'executed-preflight'
 
 local_project="$test_root/local-project"
@@ -559,7 +640,7 @@ assert_contains "$devpod_log" '/workspaces/local-project'
 assert_contains "$codex_log" '/workspaces/local-project'
 assert_contains "$codex_log" 'inferred-model'
 [[ $(wc -l <"$ssh_log") == "$ssh_lines_before" ]] || fail "local devcontainer discovery unexpectedly used an SSH alias"
-[[ $(devpod_call_count) == $((devpod_calls_before + 2)) ]] || fail "inferred warm startup used more than one preflight DevPod connection"
+[[ $(devpod_call_count) == $((devpod_calls_before + 3)) ]] || fail "inferred warm startup used unexpected DevPod connections"
 
 sync_binary="$test_root/mock-native-codex"
 printf '\177ELFmock-codex-binary\n' >"$sync_binary"
@@ -592,7 +673,7 @@ CODEX_DEVPOD_REMOTE_EXEC_PORT="$cached_remote_port" \
 CODEX_DEVPOD_TIMEOUT=5 \
 "$subject" --debug --workdir /workspace demo-workspace -- --model cached-model 2>"$cached_log"
 
-[[ $(devpod_call_count) == $((devpod_calls_before + 2)) ]] || fail "cached synchronized Codex used extra DevPod connections"
+[[ $(devpod_call_count) == $((devpod_calls_before + 3)) ]] || fail "cached synchronized Codex used unexpected DevPod connections"
 assert_contains "$cached_log" 'debug: using cached host Codex binary'
 assert_not_contains "$cached_log" 'caching codex-cli'
 
@@ -629,7 +710,7 @@ CODEX_DEVPOD_REMOTE_EXEC_PORT="$cold_remote_port" \
 CODEX_DEVPOD_TIMEOUT=5 \
 "$subject" --workdir /workspace demo-workspace -- --model cold-model 2>"$cold_log"
 
-[[ $(devpod_call_count) == $((devpod_calls_before + 3)) ]] || fail "first Codex setup used unexpected extra DevPod connections"
+[[ $(devpod_call_count) == $((devpod_calls_before + 4)) ]] || fail "first Codex setup used unexpected extra DevPod connections"
 assert_contains "$cold_log" 'caching codex-cli 9.9.9 inside DevPod; this can take some time'
 assert_contains "$cold_log" 'setup: mkdir; gzip/cat; chmod; mv; SHA-256; codex --version'
 assert_contains "$cold_log" 'warning: gzip not found in DevPod; using uncompressed Codex transfer fallback'
@@ -637,7 +718,7 @@ assert_not_contains "$devpod_log" "$secret_value"
 
 fallback_bin="$test_root/fallback-bin"
 mkdir -p "$fallback_bin"
-for command_name in bash awk grep mktemp od rm rmdir sed sleep tail tr uname; do
+for command_name in bash awk grep ln mkdir mktemp od rm rmdir sed sleep tail tr uname; do
   command_path=$(command -v "$command_name") || fail "required test command was not found: $command_name"
   ln -s "$command_path" "$fallback_bin/$command_name"
 done
@@ -740,9 +821,9 @@ PATH="$test_root/bin:$PATH" \
   python3 "$stream_install_capture" y "$remote_install_log" "$installer"
 assert_contains "$remote_install_log" "codex-devpod is not installed at $remote_install_dir/codex-devpod and will be installed."
 assert_contains "$remote_install_log" 'Continue? [y/N]'
-assert_contains "$remote_install_log" 'Downloading codex-devpod 0.1.0'
+assert_contains "$remote_install_log" 'Downloading codex-devpod 0.1.1'
 assert_contains "$remote_install_log" "Installed $remote_install_dir/codex-devpod"
-assert_contains "$remote_curl_log" 'https://raw.githubusercontent.com/alltiptop/codex-devpod/v0.1.0/bin/codex-devpod'
+assert_contains "$remote_curl_log" 'https://raw.githubusercontent.com/alltiptop/codex-devpod/v0.1.1/bin/codex-devpod'
 cmp -s "$subject" "$remote_install_dir/codex-devpod" || fail "streamed installer did not install the downloaded wrapper"
 
 remote_update_log="$test_root/remote-update.log"
@@ -764,7 +845,7 @@ if PATH="$test_root/bin:$PATH" \
   python3 "$stream_install_capture" y "$remote_failure_log" "$installer"; then
   fail "streamed installer accepted a failed download"
 fi
-assert_contains "$remote_failure_log" 'failed to download codex-devpod 0.1.0'
+assert_contains "$remote_failure_log" 'failed to download codex-devpod 0.1.1'
 [[ $(file_sha256 "$remote_install_dir/codex-devpod") == "$remote_before_failure" ]] || fail "failed download changed the installed wrapper"
 
 remote_declined_dir="$test_root/remote-declined-bin"
