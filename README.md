@@ -49,14 +49,14 @@ compatible Codex executable: either install Codex in the image, or allow the
 wrapper to cache the standalone host binary when the host and container OS and
 architecture match.
 
-> macOS compatibility has not been tested yet. The wrapper targets the bundled
-> Bash 3.2 and has a `macos-latest` CI job prepared for when the project is
-> published.
+> Real DevPod execution on macOS has not been tested yet. The wrapper targets
+> the bundled Bash 3.2 and is covered by the `macos-latest` CI job.
 
 Conditional and optional dependencies:
 
 | Dependency | When it is used | Fallback or way to avoid it |
 | --- | --- | --- |
+| `curl` | One-line installation or update | Clone or download the repository and run `./install.sh` |
 | OpenSSH client with `ssh -G` | Automatic `workdir` detection for an explicitly named DevPod workspace | Run without `WORKSPACE` from a project containing `.devcontainer`, or pass `--workdir` |
 | `python3` or `python` | Selecting free local ports | Bash chooses and probes random high ports |
 | `nc` | Checking whether a local TCP port is open | Bash `/dev/tcp` support |
@@ -70,25 +70,35 @@ causes it to use a fallback.
 
 Docker and Podman are not direct dependencies of this wrapper; DevPod uses the
 runtime required by its configured provider. `jq` and Node.js are not required.
-Git is only needed for the clone-based installation example, not at runtime.
+Git is only needed for clone-based installation, and `curl` only for streamed
+installation or updates; neither is needed at runtime.
 
-Running `tests/test.sh` requires Bash, Python 3, and either `sha256sum` or
+Running `tests/test.sh` requires Bash, Python 3, `cmp`, and either `sha256sum` or
 `shasum`. DevPod and Codex are mocked by the test suite, and Docker/Podman are
 not needed for the normal tests.
 
 ## Install
 
 The installer is POSIX `sh` compatible and installs only the wrapper script.
+For a one-line install or update, run this in an interactive terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alltiptop/codex-devpod/main/install.sh | sh
+```
+
+The installer reports whether `codex-devpod` will be installed or updated and
+always asks `Continue? [y/N]`; only `y` or `yes` continues. In streamed mode it
+downloads the wrapper only after confirmation, pins it to the matching release
+tag, validates it, then atomically replaces the installed file. Run the same
+command to update.
+
+To install from a local checkout instead:
 
 ```sh
 git clone https://github.com/alltiptop/codex-devpod.git
 cd codex-devpod
 ./install.sh
 ```
-
-Before writing anything, the installer reports whether `codex-devpod` will be
-installed or updated and always asks `Continue? [y/N]`. Only `y` or `yes`
-continues; any other answer cancels the operation.
 
 Sign in once on the host:
 

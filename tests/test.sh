@@ -58,6 +58,8 @@ if command -v ssh >/dev/null 2>&1; then
 fi
 
 [[ $($subject --version) == "codex-devpod 0.1.0" ]] || fail "unexpected version output"
+installer_version=$(sed -n 's/^program_version=//p' "$installer")
+[[ $installer_version == 0.1.0 ]] || fail "installer version does not match the wrapper version"
 $subject --help | grep -F 'Run host-authenticated Codex' >/dev/null || fail "help output is missing"
 
 if $subject --sync invalid demo >/dev/null 2>&1; then
@@ -68,6 +70,7 @@ mkdir -p "$test_root/bin"
 listener="$test_root/listener.py"
 pty_capture="$test_root/capture-failed-pty.py"
 no_tty_capture="$test_root/capture-no-tty.py"
+stream_install_capture="$test_root/capture-stream-install.py"
 codex_log="$test_root/codex.log"
 devpod_log="$test_root/devpod.log"
 ssh_log="$test_root/ssh.log"
@@ -91,16 +94,84 @@ import subprocess
 import sys
 
 answer, output_path, *command = sys.argv[1:]
+if command[0] == "--stream":
+    with open(command[1], "rb") as script:
+        input_data = script.read()
+    command = ["/bin/sh"]
+else:
+    input_data = (answer + "\n").encode()
+
 with open(output_path, "wb") as output:
     result = subprocess.run(
         command,
-        input=(answer + "\n").encode(),
+        input=input_data,
         stdout=output,
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
 
 raise SystemExit(result.returncode)
+PY
+
+cat >"$stream_install_capture" <<'PY'
+import errno
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+answer, output_path, script_path = sys.argv[1:]
+script = os.open(script_path, os.O_RDONLY)
+pid, master = pty.fork()
+
+if pid == 0:
+    os.dup2(script, 0)
+    if script != 0:
+        os.close(script)
+    os.execve("/bin/sh", ["sh"], os.environ.copy())
+
+os.close(script)
+chunks = []
+answered = False
+deadline = time.monotonic() + 15
+
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        os.kill(pid, signal.SIGTERM)
+        os.waitpid(pid, 0)
+        raise SystemExit("streamed installer timed out")
+
+    readable, _, _ = select.select([master], [], [], remaining)
+    if not readable:
+        continue
+
+    try:
+        chunk = os.read(master, 4096)
+    except OSError as error:
+        if error.errno == errno.EIO:
+            break
+        raise
+    if not chunk:
+        break
+
+    chunks.append(chunk)
+    if not answered and b"Continue? [y/N]" in b"".join(chunks):
+        os.write(master, (answer + "\n").encode())
+        answered = True
+
+os.close(master)
+_, wait_status = os.waitpid(pid, 0)
+with open(output_path, "wb") as output:
+    output.write(b"".join(chunks))
+
+if not answered:
+    raise SystemExit("streamed installer did not ask for confirmation")
+if os.WIFEXITED(wait_status):
+    raise SystemExit(os.WEXITSTATUS(wait_status))
+raise SystemExit(128 + os.WTERMSIG(wait_status))
 PY
 
 cat >"$pty_capture" <<'PY'
@@ -327,7 +398,33 @@ done
 printf '%s\n' 'proxycommand "/mock/devpod" ssh --stdio --context test-context --user node demo-workspace --workdir "/workspace"'
 MOCK_SSH
 
-chmod 0755 "$test_root/bin/codex" "$test_root/bin/devpod" "$test_root/bin/ssh"
+cat >"$test_root/bin/curl" <<'MOCK_CURL'
+#!/bin/sh
+set -eu
+
+output=
+url=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o | --output)
+      output=$2
+      shift 2
+      ;;
+    -*) shift ;;
+    *)
+      url=$1
+      shift
+      ;;
+  esac
+done
+
+printf '%s\n' "$url" >>"$MOCK_CURL_LOG"
+[ "${MOCK_CURL_FAIL:-0}" != 1 ] || exit 22
+[ -n "$output" ] || exit 64
+cp "$MOCK_CURL_SOURCE" "$output"
+MOCK_CURL
+
+chmod 0755 "$test_root/bin/codex" "$test_root/bin/devpod" "$test_root/bin/ssh" "$test_root/bin/curl"
 
 local_exec_port=$(free_port)
 local_app_port=$(free_port)
@@ -632,5 +729,64 @@ assert_contains "$declined_install_log" 'Cancelled.'
 
 CODEX_DEVPOD_INSTALL_DIR="$install_dir" "$installer" --uninstall >/dev/null
 [[ ! -e $install_dir/codex-devpod ]] || fail "uninstaller did not remove the executable"
+
+remote_install_dir="$test_root/remote-install-bin"
+remote_install_log="$test_root/remote-install.log"
+remote_curl_log="$test_root/remote-curl.log"
+PATH="$test_root/bin:$PATH" \
+  MOCK_CURL_LOG="$remote_curl_log" \
+  MOCK_CURL_SOURCE="$subject" \
+  CODEX_DEVPOD_INSTALL_DIR="$remote_install_dir" \
+  python3 "$stream_install_capture" y "$remote_install_log" "$installer"
+assert_contains "$remote_install_log" "codex-devpod is not installed at $remote_install_dir/codex-devpod and will be installed."
+assert_contains "$remote_install_log" 'Continue? [y/N]'
+assert_contains "$remote_install_log" 'Downloading codex-devpod 0.1.0'
+assert_contains "$remote_install_log" "Installed $remote_install_dir/codex-devpod"
+assert_contains "$remote_curl_log" 'https://raw.githubusercontent.com/alltiptop/codex-devpod/v0.1.0/bin/codex-devpod'
+cmp -s "$subject" "$remote_install_dir/codex-devpod" || fail "streamed installer did not install the downloaded wrapper"
+
+remote_update_log="$test_root/remote-update.log"
+PATH="$test_root/bin:$PATH" \
+  MOCK_CURL_LOG="$remote_curl_log" \
+  MOCK_CURL_SOURCE="$subject" \
+  CODEX_DEVPOD_INSTALL_DIR="$remote_install_dir" \
+  python3 "$stream_install_capture" y "$remote_update_log" "$installer"
+assert_contains "$remote_update_log" "codex-devpod is already installed at $remote_install_dir/codex-devpod and will be updated."
+assert_contains "$remote_update_log" "Updated $remote_install_dir/codex-devpod"
+
+remote_before_failure=$(file_sha256 "$remote_install_dir/codex-devpod")
+remote_failure_log="$test_root/remote-failure.log"
+if PATH="$test_root/bin:$PATH" \
+  MOCK_CURL_LOG="$remote_curl_log" \
+  MOCK_CURL_SOURCE="$subject" \
+  MOCK_CURL_FAIL=1 \
+  CODEX_DEVPOD_INSTALL_DIR="$remote_install_dir" \
+  python3 "$stream_install_capture" y "$remote_failure_log" "$installer"; then
+  fail "streamed installer accepted a failed download"
+fi
+assert_contains "$remote_failure_log" 'failed to download codex-devpod 0.1.0'
+[[ $(file_sha256 "$remote_install_dir/codex-devpod") == "$remote_before_failure" ]] || fail "failed download changed the installed wrapper"
+
+remote_declined_dir="$test_root/remote-declined-bin"
+remote_declined_log="$test_root/remote-declined.log"
+remote_declined_curl_log="$test_root/remote-declined-curl.log"
+PATH="$test_root/bin:$PATH" \
+  MOCK_CURL_LOG="$remote_declined_curl_log" \
+  MOCK_CURL_SOURCE="$subject" \
+  CODEX_DEVPOD_INSTALL_DIR="$remote_declined_dir" \
+  python3 "$stream_install_capture" n "$remote_declined_log" "$installer"
+assert_contains "$remote_declined_log" 'Cancelled.'
+[[ ! -e $remote_declined_dir ]] || fail "declined streamed install created the destination"
+[[ ! -e $remote_declined_curl_log ]] || fail "declined streamed install downloaded the wrapper"
+
+remote_no_tty_log="$test_root/remote-no-tty.log"
+if PATH="$test_root/bin:$PATH" \
+  MOCK_CURL_LOG="$remote_curl_log" \
+  MOCK_CURL_SOURCE="$subject" \
+  CODEX_DEVPOD_INSTALL_DIR="$test_root/remote-no-tty-bin" \
+  python3 "$no_tty_capture" y "$remote_no_tty_log" --stream "$installer"; then
+  fail "streamed installer ran without an interactive terminal"
+fi
+assert_contains "$remote_no_tty_log" 'an interactive terminal is required for streamed installation'
 
 printf '%s\n' 'All tests passed.'
