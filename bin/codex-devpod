@@ -270,7 +270,8 @@ find_local_devcontainer() {
   local directory
   local parent
   local candidate
-  local -a candidates
+  local candidate_count
+  local only_candidate
 
   directory=$(pwd -P) || return 1
   [[ $directory != *$'\n'* && $directory != *$'\r'* ]] || return 1
@@ -287,16 +288,20 @@ find_local_devcontainer() {
       return 0
     fi
 
-    candidates=()
+    candidate_count=0
+    only_candidate=""
     for candidate in "$directory"/.devcontainer/*/devcontainer.json; do
-      [[ -f $candidate ]] && candidates+=("$candidate")
+      if [[ -f $candidate ]]; then
+        candidate_count=$((candidate_count + 1))
+        only_candidate=$candidate
+      fi
     done
-    if ((${#candidates[@]} == 1)); then
+    if ((candidate_count == 1)); then
       local_project_root=$directory
-      local_devcontainer_config=${candidates[0]}
+      local_devcontainer_config=$only_candidate
       return 0
     fi
-    if ((${#candidates[@]} > 1)); then
+    if ((candidate_count > 1)); then
       devcontainer_discovery_error="multiple devcontainer configurations found in $directory/.devcontainer"
       return 2
     fi
@@ -482,6 +487,7 @@ ready_timeout=${CODEX_DEVPOD_TIMEOUT:-20}
 debug_enabled=0
 keep_logs=0
 codex_args=()
+codex_arg_count=0
 
 if is_true "${CODEX_DEVPOD_DEBUG:-}"; then
   debug_enabled=1
@@ -549,6 +555,7 @@ while (($# > 0)); do
     --)
       shift
       codex_args=("$@")
+      codex_arg_count=$#
       break
       ;;
     -*)
@@ -561,6 +568,7 @@ while (($# > 0)); do
         shift
       fi
       codex_args=("$@")
+      codex_arg_count=$#
       break
       ;;
   esac
@@ -1050,11 +1058,11 @@ validate_single_line "host Codex home" "$host_codex_home"
 host_launch_cwd=$(pwd -P) || die "could not resolve the host working directory"
 validate_single_line "host working directory" "$host_launch_cwd"
 
-app_server_config_args=()
+app_server_args=(app-server)
 if [[ -f $host_codex_home/config.toml ]]; then
   while IFS= read -r mcp_server_key; do
     [[ -n $mcp_server_key ]] || continue
-    app_server_config_args+=(
+    app_server_args+=(
       -c "mcp_servers.${mcp_server_key}.cwd=$(toml_quote "$host_launch_cwd")"
     )
   done < <(
@@ -1273,8 +1281,7 @@ start_app_server() {
 
     : >"$app_log"
     CODEX_HOME="$app_codex_home" CODEX_EXEC_SERVER_URL="ws://127.0.0.1:$local_exec_port" \
-      "$host_codex" app-server \
-      "${app_server_config_args[@]}" \
+      "$host_codex" "${app_server_args[@]}" \
       --listen "ws://127.0.0.1:$local_app_port" \
       --ws-auth capability-token \
       --ws-token-file "$app_token_file" \
@@ -1309,12 +1316,17 @@ log "starting isolated execution in DevPod workspace '$workspace'"
 start_execution_transport || die "could not start the DevPod exec-server tunnel"
 start_app_server || die "could not start the host app-server"
 
+tui_args=(
+  --remote "ws://127.0.0.1:$local_app_port"
+  --remote-auth-token-env CODEX_DEVPOD_APP_TOKEN
+  -C "$remote_workdir"
+)
+if ((codex_arg_count > 0)); then
+  tui_args+=("${codex_args[@]}")
+fi
+
 set +e
-CODEX_DEVPOD_APP_TOKEN="$app_token" "$host_codex" \
-  --remote "ws://127.0.0.1:$local_app_port" \
-  --remote-auth-token-env CODEX_DEVPOD_APP_TOKEN \
-  -C "$remote_workdir" \
-  "${codex_args[@]}"
+CODEX_DEVPOD_APP_TOKEN="$app_token" "$host_codex" "${tui_args[@]}"
 tui_status=$?
 set -e
 

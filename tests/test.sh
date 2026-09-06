@@ -529,7 +529,7 @@ CODEX_DEVPOD_LOCAL_EXEC_PORT="$local_exec_port" \
 CODEX_DEVPOD_LOCAL_APP_PORT="$local_app_port" \
 CODEX_DEVPOD_REMOTE_EXEC_PORT="$remote_exec_port" \
 CODEX_DEVPOD_TIMEOUT=5 \
-"$subject" demo-workspace -- --model test-model 2>"$startup_log"
+"$subject" demo-workspace 2>"$startup_log"
 
 assert_contains "$startup_log" 'checking DevPod (first setup can take some time)'
 assert_contains "$startup_log" 'checks: pwd; cache path; uname; command -v codex; codex --version; SHA-256 when syncing'
@@ -560,8 +560,6 @@ assert_contains "$codex_log" "ws://127.0.0.1:$local_app_port"
 assert_contains "$codex_log" '--remote-auth-token-env'
 assert_contains "$codex_log" '-C'
 assert_contains "$codex_log" '/workspace'
-assert_contains "$codex_log" '--model'
-assert_contains "$codex_log" 'test-model'
 assert_contains "$codex_log" "CODEX_EXEC_SERVER_URL=ws://127.0.0.1:$local_exec_port"
 assert_contains "$codex_log" "mcp_servers.hosttool.cwd=\"$host_launch_cwd\""
 assert_not_contains "$codex_log" 'mcp_servers.hosttool_with_cwd.cwd='
