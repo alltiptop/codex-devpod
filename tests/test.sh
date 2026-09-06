@@ -6,6 +6,7 @@ project_root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 subject="$project_root/bin/codex-devpod"
 installer="$project_root/install.sh"
 test_root=$(mktemp -d "${TMPDIR:-/tmp}/codex-devpod-test.XXXXXX")
+test_root=$(CDPATH= cd -- "$test_root" && pwd -P)
 
 cleanup() {
   rm -rf "$test_root"

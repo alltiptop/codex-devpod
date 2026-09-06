@@ -925,8 +925,8 @@ cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
 
-  stop_process "$app_pid"
-  stop_process "$tunnel_pid"
+  stop_process "$app_pid" 2>/dev/null
+  stop_process "$tunnel_pid" 2>/dev/null
   rm -f "$app_token_file"
 
   if ((keep_logs == 1 || status != 0)); then
@@ -997,7 +997,7 @@ exec $quoted_codex exec-server --listen $(shell_quote "$listen_url")"
       sleep 0.1
     done
 
-    stop_process "$tunnel_pid"
+    stop_process "$tunnel_pid" 2>/dev/null
     tunnel_pid=""
     if [[ -n ${CODEX_DEVPOD_LOCAL_EXEC_PORT:-} || -n ${CODEX_DEVPOD_REMOTE_EXEC_PORT:-} ]]; then
       break
@@ -1047,7 +1047,7 @@ start_app_server() {
       sleep 0.1
     done
 
-    stop_process "$app_pid"
+    stop_process "$app_pid" 2>/dev/null
     app_pid=""
     if [[ -n ${CODEX_DEVPOD_LOCAL_APP_PORT:-} ]]; then
       break
