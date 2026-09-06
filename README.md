@@ -1,5 +1,12 @@
 # codex-devpod
 
+- [Philosophy](#philosophy)
+- [Dependencies](#dependencies)
+- [Install](#install)
+- [Use](#use)
+- [Security notes](#security-notes)
+- [License](#license)
+
 Run Codex against any DevPod workspace while keeping OpenAI authentication on
 the host. No `auth.json`, API key, access token, keyring, SSH agent, or GPG agent
 is forwarded by this tool.
