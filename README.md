@@ -81,7 +81,7 @@ not needed for the normal tests.
 The installer is POSIX `sh` compatible and installs only the wrapper script.
 
 ```sh
-git clone https://github.com/YOUR-NAME/codex-devpod.git
+git clone https://github.com/alltiptop/codex-devpod.git
 cd codex-devpod
 ./install.sh
 ```
