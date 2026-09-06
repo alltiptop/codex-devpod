@@ -107,6 +107,9 @@ codex-devpod -- --model gpt-5.6-sol
 codex-devpod my-workspace
 codex-devpod --workdir /workspace my-workspace
 codex-devpod my-workspace -- --model gpt-5.6-sol
+
+codex-devpod my-workspace resume SESSION_ID
+codex-devpod -- resume SESSION_ID
 ```
 
 With no `WORKSPACE`, the wrapper searches the current directory and its parents
@@ -120,6 +123,12 @@ with a warning and ask for an explicit workspace or `--workdir`.
 An explicit workspace can be a DevPod name or folder accepted by `devpod ssh`.
 Wrapper options go before it; remaining arguments are passed to the Codex TUI.
 Use `--` before Codex arguments when omitting `WORKSPACE`.
+
+Codex subcommands are forwarded too. Use `resume SESSION_ID` to continue a
+session in the selected devcontainer; `codex-devpod -- resume SESSION_ID` uses
+the locally detected workspace. Prefer an explicit ID over `--last` when several
+workspaces share a path such as `/workspace`. See the official
+[Codex CLI reference](https://developers.openai.com/codex/cli/reference#codex-resume).
 
 For an explicitly named workspace, the remote working directory is read from
 the effective configuration of the DevPod-generated `WORKSPACE.devpod` SSH
