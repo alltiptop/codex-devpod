@@ -173,7 +173,7 @@ PY
   sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" 2> "$fixture/cold.log" || fail 'portable fallback failed'
   assert_contains "$fixture/cold.log" 'libonig.so.5'
   [[ $SYNCED_REMOTE_VERSION == 'codex-cli 10.0.0' ]] || fail 'latest portable version not selected'
-  [[ $(wc -l < "$fixture/remote.log") == 2 ]] || fail 'expected one failed host upload and one portable upload'
+  [[ $(wc -l < "$fixture/remote.log") -eq 2 ]] || fail 'expected one failed host upload and one portable upload'
   [[ -f $remote_cache/codex-devpod/bin/$host_version_slug/$target/host-rejected.sha256 ]] || fail 'incompatible host hash was not remembered'
   published=$SYNCED_REMOTE_CODEX
   [[ $(file_sha256 "$published") == "$(file_sha256 "$fixture/portable")" ]] || fail 'wrong binary published'
@@ -191,7 +191,7 @@ PY
   assert_contains "$fixture/offline-warm.log" 'skipping known-incompatible host'
   assert_contains "$fixture/offline-warm.log" 'previously verified portable download'
   assert_not_contains "$FIXTURE_CURL_LOG" '/releases/download/'
-  [[ $(wc -l < "$fixture/remote.log") == 1 ]] || fail 'known-incompatible host was uploaded again'
+  [[ $(wc -l < "$fixture/remote.log") -eq 1 ]] || fail 'known-incompatible host was uploaded again'
 
   # Legacy caches from the old wrapper must also suppress the bad host upload.
   legacy=$remote_cache/codex-devpod/bin/$host_version_slug/codex
@@ -200,7 +200,7 @@ PY
   preflight_rejected_hash=''
   : > "$fixture/remote.log"
   sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" 2> "$fixture/legacy.log" || fail 'legacy fallback failed'
-  [[ $(wc -l < "$fixture/remote.log") == 1 ]] || fail 'bad legacy binary was uploaded again'
+  [[ $(wc -l < "$fixture/remote.log") -eq 1 ]] || fail 'bad legacy binary was uploaded again'
 
   # All failed validations/publications must preserve the working binary.
   original_hash=$(file_sha256 "$published")
@@ -255,7 +255,7 @@ PY
   sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" 2> "$fixture/pinned.log" || fail 'pinned release setup failed'
   assert_contains "$FIXTURE_CURL_LOG" '/releases/tags/rust-v10.0.0'
   assert_not_contains "$FIXTURE_CURL_LOG" '/releases/latest'
-  [[ $(wc -l < "$fixture/remote.log") == 1 ]] || fail 'different host version uploaded for a pinned request'
+  [[ $(wc -l < "$fixture/remote.log") -eq 1 ]] || fail 'different host version uploaded for a pinned request'
   [[ $SYNCED_REMOTE_VERSION == "$desired_version" ]] || fail 'pinned version substituted'
   refresh_preflight
   : > "$FIXTURE_CURL_LOG"

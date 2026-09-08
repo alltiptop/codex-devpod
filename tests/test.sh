@@ -671,7 +671,7 @@ assert_contains "$devpod_log" "$local_project"
 assert_contains "$devpod_log" '/workspaces/local-project'
 assert_contains "$codex_log" '/workspaces/local-project'
 assert_contains "$codex_log" 'inferred-model'
-[[ $(wc -l <"$ssh_log") == "$ssh_lines_before" ]] || fail "local devcontainer discovery unexpectedly used an SSH alias"
+[[ $(wc -l <"$ssh_log") -eq "$ssh_lines_before" ]] || fail "local devcontainer discovery unexpectedly used an SSH alias"
 [[ $(devpod_call_count) == $((devpod_calls_before + 3)) ]] || fail "inferred warm startup used unexpected DevPod connections"
 
 sync_binary="$test_root/mock-native-codex"
