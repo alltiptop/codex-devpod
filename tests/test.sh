@@ -385,11 +385,20 @@ case "$command_string" in
     printf '%s\n' '__CODEX_DEVPOD_PREFLIGHT_CACHE__/tmp/mock-codex-devpod-cache'
     printf '__CODEX_DEVPOD_PREFLIGHT_OS__%s\n' "${MOCK_REMOTE_OS:-$(uname -s)}"
     printf '__CODEX_DEVPOD_PREFLIGHT_ARCH__%s\n' "${MOCK_REMOTE_ARCH:-$(uname -m)}"
+    case "${MOCK_REMOTE_OS:-$(uname -s)}/${MOCK_REMOTE_ARCH:-$(uname -m)}" in
+      Linux/x86_64) target=x86_64-unknown-linux-musl ;;
+      Linux/aarch64|Linux/arm64) target=aarch64-unknown-linux-musl ;;
+      Darwin/x86_64) target=x86_64-apple-darwin ;;
+      Darwin/arm64) target=aarch64-apple-darwin ;;
+      *) target=unsupported ;;
+    esac
+    printf '__CODEX_DEVPOD_PREFLIGHT_TARGET__%s\n' "$target"
     printf '%s\n' '__CODEX_DEVPOD_PREFLIGHT_CODEX__/remote/bin/codex'
     printf '__CODEX_DEVPOD_PREFLIGHT_CODEX_VERSION__%s\n' "$remote_version"
     printf '__CODEX_DEVPOD_PREFLIGHT_SHA256__%s\n' "${MOCK_REMOTE_SHA256:-yes}"
     printf '__CODEX_DEVPOD_PREFLIGHT_GZIP__%s\n' "${MOCK_REMOTE_GZIP:-yes}"
     if [[ -n $cached_hash ]]; then
+      printf '__CODEX_DEVPOD_PREFLIGHT_CACHED__%s\n' "/tmp/mock-codex-devpod-cache/codex-devpod/bin/codex-cli_9.9.9/$target/codex"
       printf '__CODEX_DEVPOD_PREFLIGHT_CACHED_HASH__%s\n' "$cached_hash"
     fi
     if [[ -n $cached_version ]]; then
@@ -483,6 +492,31 @@ cp "$MOCK_CURL_SOURCE" "$output"
 MOCK_CURL
 
 chmod 0755 "$test_root/bin/codex" "$test_root/bin/devpod" "$test_root/bin/ssh" "$test_root/bin/curl"
+
+# Stop just after binary selection, before opening sockets or starting servers.
+check_release_selection() {
+  local expected=$1
+  shift
+  local output=$test_root/release-selection.log
+  if PATH="$test_root/bin:$PATH" \
+    MOCK_CODEX_LOG="$codex_log" MOCK_DEVPOD_LOG="$devpod_log" \
+    CODEX_DEVPOD_CODEX="$test_root/bin/codex" CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
+    CODEX_DEVPOD_VERSION=rust-v8.8.8 CODEX_DEVPOD_LOCAL_EXEC_PORT=invalid \
+    "$subject" --workdir /workspace "$@" demo-workspace > "$output" 2>&1; then
+    fail 'selection fixture unexpectedly launched Codex'
+  fi
+  assert_contains "$output" "$expected"
+}
+check_release_selection 'CODEX_DEVPOD_LOCAL_EXEC_PORT must be an integer' --version=latest
+check_release_selection 'CODEX_DEVPOD_LOCAL_EXEC_PORT must be an integer' --version=9.9.9 --sync=never
+check_release_selection 'CODEX_DEVPOD_LOCAL_EXEC_PORT must be an integer' --version=rust-v9.9.9 --remote-codex /remote/bin/codex --sync=always
+check_release_selection 'does not match --version=rust-v8.8.8' --sync=never
+check_release_selection 'does not match --version=rust-v8.8.8' --remote-codex /remote/bin/codex
+check_release_selection '--version= must be latest or a Codex release tag' --version=../bad
+check_release_selection '--version requires a value' --version=
+# Keep the existing connection-count assertions independent of selection tests.
+: > "$devpod_log"
+: > "$codex_log"
 
 local_exec_port=$(free_port)
 local_app_port=$(free_port)
@@ -710,8 +744,8 @@ CODEX_DEVPOD_TIMEOUT=5 \
 
 [[ $(devpod_call_count) == $((devpod_calls_before + 4)) ]] || fail "first Codex setup used unexpected extra DevPod connections"
 assert_contains "$cold_log" 'caching codex-cli 9.9.9 inside DevPod; this can take some time'
-assert_contains "$cold_log" 'setup: mkdir; gzip/cat; chmod; mv; SHA-256; codex --version'
-assert_contains "$cold_log" 'warning: gzip not found in DevPod; using uncompressed Codex transfer fallback'
+assert_contains "$cold_log" 'setup: receive temporary file; SHA-256; version and capabilities; atomic publication'
+assert_contains "$cold_log" 'warning: gzip not found on both sides; using uncompressed Codex transfer fallback'
 assert_not_contains "$devpod_log" "$secret_value"
 
 fallback_bin="$test_root/fallback-bin"
@@ -867,5 +901,8 @@ if PATH="$test_root/bin:$PATH" \
   fail "streamed installer ran without an interactive terminal"
 fi
 assert_contains "$remote_no_tty_log" 'an interactive terminal is required for streamed installation'
+
+# Exercise real POSIX setup commands against isolated local fixtures.
+source "$project_root/tests/binary-setup.sh"
 
 printf '%s\n' 'All tests passed.'

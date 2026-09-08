@@ -78,6 +78,8 @@ Options:
                          (env: CODEX_DEVPOD_REMOTE_CODEX)
   --sync MODE            Remote Codex sync mode: auto, always, or never
                          (env: CODEX_DEVPOD_SYNC; default: auto)
+  --version=RELEASE      Portable release: latest (default), rust-v0.153.4,
+                         or 0.153.4 (env: CODEX_DEVPOD_VERSION)
   --debug                Keep runtime logs and print extra diagnostics
   -h, --help             Show this help
   -V, --version          Show the version
@@ -483,6 +485,7 @@ context=${CODEX_DEVPOD_CONTEXT:-}
 remote_workdir=${CODEX_DEVPOD_WORKDIR:-}
 requested_remote_codex=${CODEX_DEVPOD_REMOTE_CODEX:-}
 sync_mode=${CODEX_DEVPOD_SYNC:-auto}
+codex_release=${CODEX_DEVPOD_VERSION:-latest}
 ready_timeout=${CODEX_DEVPOD_TIMEOUT:-20}
 debug_enabled=0
 keep_logs=0
@@ -548,6 +551,11 @@ while (($# > 0)); do
       usage
       exit 0
       ;;
+    --version=*)
+      codex_release=${1#*=}
+      require_value --version "$codex_release"
+      shift
+      ;;
     -V | --version)
       printf '%s %s\n' "$PROGRAM_NAME" "$PROGRAM_VERSION"
       exit 0
@@ -594,6 +602,14 @@ case "$sync_mode" in
   auto | always | never) ;;
   *) die "--sync must be auto, always, or never" ;;
 esac
+
+desired_version=''
+if [[ $codex_release != latest ]]; then
+  codex_release=${codex_release#rust-v}
+  [[ $codex_release =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha(\.[0-9]+){0,2}|beta(\.[0-9]+)?))?$ ]] || die "--version= must be latest or a Codex release tag such as rust-v0.153.4"
+  desired_version="codex-cli $codex_release"
+  codex_release=rust-v$codex_release
+fi
 
 [[ $ready_timeout =~ ^[0-9]+$ ]] || die "CODEX_DEVPOD_TIMEOUT must be an integer"
 ((ready_timeout >= 1 && ready_timeout <= 300)) || die "CODEX_DEVPOD_TIMEOUT must be between 1 and 300"
@@ -698,214 +714,325 @@ tagged_value() {
   printf '%s\n' "$output" | sed -n "s/^${tag}//p" | last_nonempty_line
 }
 
+# Shared POSIX helpers: preflight and publication must apply identical probes.
+remote_binary_helpers() {
+  cat <<'SH'
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+has_option() {
+  printf '%s\n' "$1" | grep -Eq -e "(^|[[:space:]])$2([=[:space:]]|$)"
+}
+probe_codex() (
+  binary=$1
+  if ! output=$("$binary" --version 2>&1); then
+    printf 'Codex execution failed: %s\n' "$binary" >&2
+    printf '%s\n' "$output" | sed -n '1,3p' >&2
+    exit 1
+  fi
+  version=$(printf '%s\n' "$output" | sed '/^[[:space:]]*$/d' | tail -n 1 | tr -d '\r')
+  case "$version" in 'codex-cli '*) ;; *) echo 'invalid Codex version output' >&2; exit 1 ;; esac
+  help=$("$binary" --help 2>&1) &&
+    has_option "$help" --remote && has_option "$help" --remote-auth-token-env &&
+    help=$("$binary" app-server --help 2>&1) &&
+    has_option "$help" --listen && has_option "$help" --ws-auth && has_option "$help" --ws-token-file &&
+    help=$("$binary" exec-server --help 2>&1) &&
+    has_option "$help" --listen || {
+      echo 'Codex lacks required remote transport capabilities' >&2
+      exit 1
+    }
+  printf '%s\n' "$version"
+)
+portable_target() {
+  case "$1/$2" in
+    Linux/x86_64|Linux/amd64) echo x86_64-unknown-linux-musl ;;
+    Linux/aarch64|Linux/arm64) echo aarch64-unknown-linux-musl ;;
+    Darwin/x86_64|Darwin/amd64) echo x86_64-apple-darwin ;;
+    Darwin/aarch64|Darwin/arm64) echo aarch64-apple-darwin ;;
+    *) echo unsupported ;;
+  esac
+}
+SH
+}
+
 remote_preflight() {
   local workdir=$1
-  local remote_candidate=${requested_remote_codex:-codex}
   local inspect_cached=0
-  local quoted_candidate
-  local quoted_inspect_cached
-  local quoted_version_slug
-
   if [[ -z $requested_remote_codex && $sync_mode != never ]]; then
     inspect_cached=1
   fi
-  quoted_candidate=$(shell_quote "$remote_candidate")
-  quoted_inspect_cached=$(shell_quote "$inspect_cached")
-  quoted_version_slug=$(shell_quote "$host_version_slug")
-
-  remote_ssh \
-    --start-services=false \
-    --workdir "$workdir" \
-    --command "set -eu
+  remote_ssh --start-services=false --workdir "$workdir" --command "set -eu
+$(remote_binary_helpers)
 inspect_codex() (
   label=\$1
-  requested=\$2
-  resolved=\$(command -v \"\$requested\" 2>/dev/null || true)
+  resolved=\$(command -v \"\$2\" 2>/dev/null || true)
   [ -n \"\$resolved\" ] || exit 0
   printf '__CODEX_DEVPOD_PREFLIGHT_%s__%s\\n' \"\$label\" \"\$resolved\"
-  \"\$resolved\" --help 2>&1 | grep -q -e '--remote' || exit 0
-  \"\$resolved\" exec-server --help 2>&1 | grep -q -e '--listen' || exit 0
-  version_output=\$(\"\$resolved\" --version 2>&1 || true)
-  version=\$(printf '%s\\n' \"\$version_output\" | sed '/^[[:space:]]*\$/d' | tail -n 1 | tr -d '\\r')
-  [ -n \"\$version\" ] || exit 0
+  if [ -f \"\$resolved\" ] && [ \"\$has_sha256\" = yes ]; then
+    printf '__CODEX_DEVPOD_PREFLIGHT_%s_HASH__%s\\n' \"\$label\" \"\$(sha256 \"\$resolved\")\"
+  fi
+  version=\$(probe_codex \"\$resolved\") || exit 0
   printf '__CODEX_DEVPOD_PREFLIGHT_%s_VERSION__%s\\n' \"\$label\" \"\$version\"
 )
-
 working_directory=\$(pwd -P)
-case \"\$working_directory\" in
-  /*) ;;
-  *) exit 1 ;;
-esac
+case \"\$working_directory\" in /*) ;; *) exit 1 ;; esac
 [ -d \"\$working_directory\" ] || exit 1
-
-if [ -n \"\${XDG_CACHE_HOME:-}\" ]; then
-  remote_cache=\$XDG_CACHE_HOME
-elif [ -n \"\${HOME:-}\" ]; then
-  remote_cache=\$HOME/.cache
-else
-  remote_cache=/tmp/codex-devpod-\$(id -u)
-fi
-
+remote_cache=\${XDG_CACHE_HOME:-\${HOME:-/tmp/codex-devpod-\$(id -u)}/.cache}
+remote_os=\$(uname -s)
+remote_arch=\$(uname -m)
+target=\$(portable_target \"\$remote_os\" \"\$remote_arch\")
 printf '__CODEX_DEVPOD_PREFLIGHT_WORKDIR__%s\\n' \"\$working_directory\"
 printf '__CODEX_DEVPOD_PREFLIGHT_CACHE__%s\\n' \"\$remote_cache\"
-printf '__CODEX_DEVPOD_PREFLIGHT_OS__%s\\n' \"\$(uname -s)\"
-printf '__CODEX_DEVPOD_PREFLIGHT_ARCH__%s\\n' \"\$(uname -m)\"
-if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then
-  printf '%s\\n' '__CODEX_DEVPOD_PREFLIGHT_SHA256__yes'
-else
-  printf '%s\\n' '__CODEX_DEVPOD_PREFLIGHT_SHA256__no'
-fi
+printf '__CODEX_DEVPOD_PREFLIGHT_OS__%s\\n' \"\$remote_os\"
+printf '__CODEX_DEVPOD_PREFLIGHT_ARCH__%s\\n' \"\$remote_arch\"
+printf '__CODEX_DEVPOD_PREFLIGHT_TARGET__%s\\n' \"\$target\"
+has_sha256=no
+if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then has_sha256=yes; fi
+printf '__CODEX_DEVPOD_PREFLIGHT_SHA256__%s\\n' \"\$has_sha256\"
 if command -v gzip >/dev/null 2>&1; then
   printf '%s\\n' '__CODEX_DEVPOD_PREFLIGHT_GZIP__yes'
-else
-  printf '%s\\n' '__CODEX_DEVPOD_PREFLIGHT_GZIP__no'
 fi
-
-inspect_codex CODEX $quoted_candidate
-
-inspect_cached=$quoted_inspect_cached
-cached_codex=\$remote_cache/codex-devpod/bin/$quoted_version_slug/codex
-if [ \"\$inspect_cached\" = 1 ] && [ -f \"\$cached_codex\" ]; then
-  if command -v sha256sum >/dev/null 2>&1; then
-    cached_hash=\$(sha256sum \"\$cached_codex\" | awk '{print \$1}')
-  elif command -v shasum >/dev/null 2>&1; then
-    cached_hash=\$(shasum -a 256 \"\$cached_codex\" | awk '{print \$1}')
-  else
-    cached_hash=
+inspect_codex CODEX $(shell_quote "${requested_remote_codex:-codex}")
+if [ $inspect_cached = 1 ]; then
+  version_dir=\$remote_cache/codex-devpod/bin/$(shell_quote "$host_version_slug")
+  release=$(shell_quote "$codex_release")
+  inspect_codex CACHED \"\$version_dir/\$target/codex\"
+  inspect_codex LEGACY \"\$version_dir/codex\"
+  inspect_codex PORTABLE \"\$remote_cache/codex-devpod/bin/portable-\$release-\$target\"
+  if [ -f \"\$version_dir/\$target/host-rejected.sha256\" ]; then
+    printf '__CODEX_DEVPOD_PREFLIGHT_REJECTED_HASH__%s\\n' \"\$(cat \"\$version_dir/\$target/host-rejected.sha256\")\"
   fi
-  if [ -n \"\$cached_hash\" ]; then
-    printf '__CODEX_DEVPOD_PREFLIGHT_CACHED_HASH__%s\\n' \"\$cached_hash\"
-  fi
-  inspect_codex CACHED \"\$cached_codex\"
 fi"
 }
 
-SYNCED_REMOTE_CODEX=""
+# GitHub's release API supplies SHA-256 digests for the per-binary tar.gz assets.
+# Keep this embedded so the single-file installer continues to work.
+portable_archive() {
+  python3 - "$@" <<'PY'
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import tarfile
+import tempfile
 
-sync_host_codex() {
-  local remote_os=$1
-  local remote_arch=$2
-  local host_os
-  local host_arch
-  local host_hash
-  local remote_dir
-  local remote_path
-  local remote_tmp
-  local remote_hash=${preflight_cached_hash:-}
-  local installed_version=${preflight_cached_version:-}
-  local install_output
-  local install_command
-  local receive_command
-  local quoted_dir
-  local quoted_path
-  local quoted_tmp
+mode, metadata, target, requested, *paths = sys.argv[1:]
+try:
+    with open(metadata, encoding="utf-8") as stream:
+        release = json.load(stream)
+    tag = release.get("tag_name", "")
+    if not re.fullmatch(r"rust-v[0-9]+\.[0-9]+\.[0-9]+(-(alpha(\.[0-9]+){0,2}|beta(\.[0-9]+)?))?", tag) or release.get("draft"):
+        raise ValueError("invalid Codex release tag")
+    if requested == "latest":
+        if release.get("prerelease") or "-" in tag[6:]:
+            raise ValueError("latest release is not a stable Codex version")
+    elif tag != requested:
+        raise ValueError("release tag mismatch: expected " + requested + ", got " + tag)
+    name = "codex-" + target
+    assets = [a for a in release["assets"] if a.get("name") == name + ".tar.gz"]
+    if len(assets) != 1:
+        raise ValueError(tag + " has no unique portable archive for " + target)
+    asset = assets[0]
+    url = "https://github.com/openai/codex/releases/download/" + tag + "/" + name + ".tar.gz"
+    if asset.get("browser_download_url") != url:
+        raise ValueError("unexpected release asset URL")
+    digest = asset.get("digest", "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("release asset has no valid SHA-256 digest")
+    if mode == "metadata":
+        print(tag[6:] + "\t" + url)
+    else:
+        archive, destination = paths
+        with open(archive, "rb") as stream:
+            checksum = hashlib.sha256()
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                checksum.update(block)
+        if checksum.hexdigest() != digest[7:]:
+            raise ValueError("portable archive SHA-256 mismatch")
+        # Never extract paths, links, modes or owners supplied by the archive.
+        with tarfile.open(archive, "r:gz") as bundle:
+            members = bundle.getmembers()
+            if len(members) != 1 or members[0].name != name or not members[0].isreg():
+                raise ValueError("unsafe portable archive: expected one regular " + name)
+            with bundle.extractfile(members[0]) as source:
+                magic = source.read(4)
+                if magic not in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+                    raise ValueError("portable archive does not contain a native binary")
+                fd, temporary = tempfile.mkstemp(prefix=".codex-", dir=os.path.dirname(destination))
+                try:
+                    with os.fdopen(fd, "wb") as output:
+                        output.write(magic)
+                        shutil.copyfileobj(source, output)
+                    os.chmod(temporary, 0o755)
+                    os.replace(temporary, destination)
+                finally:
+                    if os.path.exists(temporary):
+                        os.unlink(temporary)
+except (OSError, ValueError, KeyError, TypeError, AttributeError, tarfile.TarError) as error:
+    print("codex-devpod: " + str(error), file=sys.stderr)
+    sys.exit(1)
+PY
+}
 
-  host_os=$(uname -s)
-  host_arch=$(normalize_arch "$(uname -m)")
-  remote_arch=$(normalize_arch "$remote_arch")
-
-  if [[ $host_os != "$remote_os" || $host_arch != "$remote_arch" ]]; then
-    debug "host and DevPod platforms differ ($host_os/$host_arch vs $remote_os/$remote_arch)"
+acquire_portable_codex() (
+  local target=$1
+  local cache_base=${XDG_CACHE_HOME:-${HOME:-}/.cache}/codex-devpod/downloads
+  local stage metadata details release_version url cache release_api
+  [[ $target != unsupported ]] || { warn "no official portable target for this container"; return 1; }
+  command -v python3 >/dev/null 2>&1 || { warn "python3 is required on the host for verified portable downloads"; return 1; }
+  [[ $cache_base == /* ]] || { warn "host download cache must be an absolute path"; return 1; }
+  mkdir -p "$cache_base" || return 1
+  stage=$(mktemp -d "$cache_base/.download.XXXXXX") || return 1
+  trap 'rm -rf "$stage"' EXIT
+  metadata=$stage/release.json
+  release_api=https://api.github.com/repos/openai/codex/releases/latest
+  if [[ $codex_release != latest ]]; then
+    release_api=https://api.github.com/repos/openai/codex/releases/tags/$codex_release
+  fi
+  if command -v curl >/dev/null 2>&1 &&
+    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      --connect-timeout 15 --max-time 60 \
+      "$release_api" -o "$metadata"; then
+    :
+  elif [[ -f $cache_base/$codex_release-$target.json ]]; then
+    warn "$codex_release release lookup unavailable; trying the previously verified portable download"
+    cp "$cache_base/$codex_release-$target.json" "$metadata" || return 1
+  else
+    warn "cannot resolve the $codex_release official Codex release (offline, unavailable, or curl missing)"
     return 1
   fi
-  if ! is_native_binary "$host_sync_binary"; then
-    debug "host Codex command is not a standalone native executable"
-    return 1
+  details=$(portable_archive metadata "$metadata" "$target" "$codex_release") || return 1
+  release_version=${details%%$'\t'*}
+  url=${details#*$'\t'}
+  cache=$cache_base/codex-cli_$release_version/$target
+  mkdir -p "$cache" || return 1
+  if [[ -f $cache/archive.tar.gz ]]; then
+    portable_archive extract "$metadata" "$target" "$codex_release" "$cache/archive.tar.gz" "$cache/codex" || return 1
+    debug "reusing verified portable download $release_version ($target)"
+  else
+    log "downloading official Codex $release_version ($codex_release, $target) on the host"
+    if ! curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      --connect-timeout 15 --max-time 300 "$url" -o "$stage/archive.tar.gz"; then
+      warn "portable Codex $release_version download unavailable; check the network and release availability"
+      return 1
+    fi
+    portable_archive extract "$metadata" "$target" "$codex_release" "$stage/archive.tar.gz" "$cache/codex" || return 1
+    mv -f "$stage/archive.tar.gz" "$cache/archive.tar.gz" || return 1
+  fi
+  mv -f "$metadata" "$cache_base/$codex_release-$target.json" || return 1
+  printf 'codex-cli %s\t%s\n' "$release_version" "$cache/codex"
+)
+
+SYNCED_REMOTE_CODEX=""
+SYNCED_REMOTE_VERSION=""
+
+sync_codex_binary() {
+  local binary=$1 expected_version=$2 target=$3 source=$4
+  local expected_hash remote_dir remote_path install_command install_output receive_command version_slug
+  expected_hash=$(sha256_file "$binary") || return 1
+  version_slug=$(printf '%s' "$expected_version" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')
+  remote_dir=$remote_cache/codex-devpod/bin/$version_slug/$target
+  remote_path=$remote_dir/codex
+  receive_command='cat'
+  if [[ ${preflight_remote_gzip:-no} == yes ]] && command -v gzip >/dev/null 2>&1; then
+    receive_command='gzip -dc'
+  else
+    warn "gzip not found on both sides; using uncompressed Codex transfer fallback"
+  fi
+  log "caching $expected_version inside DevPod; this can take some time"
+  log "setup: receive temporary file; SHA-256; version and capabilities; atomic publication"
+  install_command="set -eu
+umask 077
+$(remote_binary_helpers)
+dir=$(shell_quote "$remote_dir")
+mkdir -p \"\$dir\"
+tmp=\$(mktemp -d \"\$dir/.codex-upload.XXXXXX\")
+trap 'rm -rf \"\$tmp\"' 0
+trap 'exit 1' 1 2 15
+$receive_command > \"\$tmp/codex\"
+installed_hash=\$(sha256 \"\$tmp/codex\")
+[ \"\$installed_hash\" = $(shell_quote "$expected_hash") ] || { echo 'remote Codex checksum verification failed' >&2; exit 1; }
+chmod 0755 \"\$tmp/codex\"
+if ! installed_version=\$(probe_codex \"\$tmp/codex\") || [ \"\$installed_version\" != $(shell_quote "$expected_version") ]; then
+  echo 'remote Codex version or capability probe failed' >&2
+  if [ $(shell_quote "$source") = host ]; then
+    printf '%s\\n' \"\$installed_hash\" > \"\$tmp/rejected\"
+    mv -f \"\$tmp/rejected\" \"\$dir/host-rejected.sha256\"
+  fi
+  exit 1
+fi
+[ ! -d \"\$dir/codex\" ] || { echo 'Codex cache destination is a directory' >&2; exit 1; }
+mv -f \"\$tmp/codex\" \"\$dir/codex\" || { echo 'failed to publish remote Codex' >&2; exit 1; }
+if [ $(shell_quote "$source") = portable ]; then
+  ln -s \"\$dir/codex\" \"\$tmp/portable\"
+  pointer=$(shell_quote "$remote_cache/codex-devpod/bin/portable-$codex_release-$target")
+  [ ! -d \"\$pointer\" ] || exit 1
+  mv -f \"\$tmp/portable\" \"\$pointer\" || { echo 'failed to publish portable Codex pointer' >&2; exit 1; }
+fi
+printf '__CODEX_DEVPOD_INSTALLED_HASH__%s\\n' \"\$installed_hash\"
+printf '__CODEX_DEVPOD_INSTALLED_VERSION__%s\\n' \"\$installed_version\""
+  if [[ $receive_command == 'gzip -dc' ]]; then
+    install_output=$(gzip -c "$binary" | remote_ssh --start-services=false --command "$install_command") || return 1
+  else
+    install_output=$(remote_ssh --start-services=false --command "$install_command" <"$binary") || return 1
+  fi
+  [[ $(tagged_value "$install_output" '__CODEX_DEVPOD_INSTALLED_HASH__') == "$expected_hash" ]] || {
+    warn "remote Codex checksum verification failed"; return 1;
+  }
+  [[ $(tagged_value "$install_output" '__CODEX_DEVPOD_INSTALLED_VERSION__') == "$expected_version" ]] || {
+    warn "remote Codex version verification failed"; return 1;
+  }
+  SYNCED_REMOTE_CODEX=$remote_path
+  SYNCED_REMOTE_VERSION=$expected_version
+}
+
+sync_host_codex() {
+  local remote_os=$1 remote_arch=$2 host_hash portable_details target
+  local required_version=${desired_version:-$host_version}
+  target=$preflight_remote_target
+  if [[ $preflight_cached_version == "$required_version" && -n $preflight_cached_hash ]]; then
+    debug "using cached host Codex binary at $preflight_cached_codex"
+    SYNCED_REMOTE_CODEX=$preflight_cached_codex
+    SYNCED_REMOTE_VERSION=$required_version
+    return 0
+  fi
+  if [[ $preflight_legacy_version == "$required_version" && -n $preflight_legacy_hash ]]; then
+    SYNCED_REMOTE_CODEX=$preflight_legacy_codex
+    SYNCED_REMOTE_VERSION=$required_version
+    return 0
+  fi
+  if [[ ( $sync_mode == auto || $codex_release != latest ) && -n $preflight_portable_version && -n $preflight_portable_hash &&
+        ( -z $desired_version || $preflight_portable_version == "$desired_version" ) ]]; then
+    debug "using cached portable Codex at $preflight_portable_codex"
+    SYNCED_REMOTE_CODEX=$preflight_portable_codex
+    SYNCED_REMOTE_VERSION=$preflight_portable_version
+    return 0
   fi
   if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
     warn "sha256sum/shasum not found; skipping host Codex synchronization"
     return 1
   fi
-  host_hash=$(sha256_file "$host_sync_binary") || {
-    warn "could not calculate the host Codex SHA-256; skipping synchronization"
-    return 1
-  }
-  if [[ $preflight_remote_sha256 != yes ]]; then
-    warn "sha256sum/shasum not found in DevPod; skipping host Codex synchronization"
-    return 1
-  fi
-
-  remote_dir="$remote_cache/codex-devpod/bin/$host_version_slug"
-  remote_path="$remote_dir/codex"
-  remote_tmp="$remote_dir/.codex-upload-$$-$RANDOM"
-  validate_single_line "remote Codex cache path" "$remote_path"
-
-  if [[ $remote_hash == "$host_hash" ]]; then
-    if [[ $installed_version == "$host_version" ]]; then
-      debug "using cached host Codex binary at $remote_path"
-      SYNCED_REMOTE_CODEX=$remote_path
+  [[ $preflight_remote_sha256 == yes ]] || { warn "sha256sum/shasum not found in DevPod; cannot verify transfers"; return 1; }
+  if [[ $required_version == "$host_version" && $(uname -s) == "$remote_os" && $(normalize_arch "$(uname -m)") == "$(normalize_arch "$remote_arch")" ]] && is_native_binary "$host_sync_binary"; then
+    host_hash=$(sha256_file "$host_sync_binary") || return 1
+    if [[ $host_hash == "$preflight_rejected_hash" ||
+          ( $host_hash == "$preflight_cached_hash" && -z $preflight_cached_version ) ||
+          ( $host_hash == "$preflight_legacy_hash" && -z $preflight_legacy_version ) ]]; then
+      debug "skipping known-incompatible host Codex build"
+    elif sync_codex_binary "$host_sync_binary" "$host_version" "$target" host; then
       return 0
+    else
+      warn "host Codex could not be cached or run in DevPod; trying the official portable build"
     fi
   fi
-
-  log "caching $host_version inside DevPod; this can take some time (no credentials are copied)"
-  log "setup: mkdir; gzip/cat; chmod; mv; SHA-256; codex --version"
-  quoted_dir=$(shell_quote "$remote_dir")
-  quoted_path=$(shell_quote "$remote_path")
-  quoted_tmp=$(shell_quote "$remote_tmp")
-
-  receive_command=cat
-  if [[ ${preflight_remote_gzip:-no} == yes ]] && command -v gzip >/dev/null 2>&1; then
-    receive_command='gzip -dc'
-  elif ! command -v gzip >/dev/null 2>&1; then
-    warn "gzip not found on the host; using uncompressed Codex transfer fallback"
-  else
-    warn "gzip not found in DevPod; using uncompressed Codex transfer fallback"
-  fi
-
-  install_command="set -eu
-umask 077
-mkdir -p $quoted_dir
-tmp=$quoted_tmp
-trap 'rm -f \"\$tmp\"' 0 1 2 15
-$receive_command > \"\$tmp\"
-chmod 0755 \"\$tmp\"
-installed=$quoted_path
-mv -f \"\$tmp\" \"\$installed\"
-trap - 0 1 2 15
-
-if command -v sha256sum >/dev/null 2>&1; then
-  installed_hash=\$(sha256sum \"\$installed\" | awk '{print \$1}')
-elif command -v shasum >/dev/null 2>&1; then
-  installed_hash=\$(shasum -a 256 \"\$installed\" | awk '{print \$1}')
-else
-  installed_hash=
-fi
-
-installed_version=
-if \"\$installed\" --help 2>&1 | grep -q -e '--remote' &&
-   \"\$installed\" exec-server --help 2>&1 | grep -q -e '--listen'; then
-  version_output=\$(\"\$installed\" --version 2>&1 || true)
-  installed_version=\$(printf '%s\\n' \"\$version_output\" | sed '/^[[:space:]]*\$/d' | tail -n 1 | tr -d '\\r')
-fi
-
-printf '__CODEX_DEVPOD_INSTALLED_HASH__%s\\n' \"\$installed_hash\"
-printf '__CODEX_DEVPOD_INSTALLED_VERSION__%s\\n' \"\$installed_version\""
-
-  if [[ $receive_command == 'gzip -dc' ]]; then
-    if ! install_output=$(gzip -c "$host_sync_binary" | remote_ssh --start-services=false --command "$install_command"); then
-      warn "failed to cache the host Codex binary inside DevPod"
-      return 1
-    fi
-  else
-    if ! install_output=$(remote_ssh --start-services=false --command "$install_command" <"$host_sync_binary"); then
-      warn "failed to cache the host Codex binary inside DevPod"
-      return 1
-    fi
-  fi
-
-  remote_hash=$(tagged_value "$install_output" '__CODEX_DEVPOD_INSTALLED_HASH__')
-  if [[ $remote_hash != "$host_hash" ]]; then
-    warn "remote Codex checksum verification failed"
-    return 1
-  fi
-  installed_version=$(tagged_value "$install_output" '__CODEX_DEVPOD_INSTALLED_VERSION__')
-  if [[ $installed_version != "$host_version" ]]; then
-    warn "the synchronized Codex binary cannot run inside this container"
-    return 1
-  fi
-
-  SYNCED_REMOTE_CODEX=$remote_path
+  portable_details=$(acquire_portable_codex "$target") || return 1
+  sync_codex_binary "${portable_details#*$'\t'}" "${portable_details%%$'\t'*}" "$target" portable
 }
 
 if [[ -z $remote_workdir && $workspace_was_inferred == 1 ]]; then
@@ -957,6 +1084,19 @@ preflight_remote_sha256=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFL
 preflight_remote_gzip=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_GZIP__')
 preflight_cached_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED_HASH__')
 preflight_cached_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED_VERSION__')
+preflight_cached_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED__')
+preflight_legacy_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_LEGACY__')
+preflight_legacy_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_LEGACY_HASH__')
+preflight_legacy_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_LEGACY_VERSION__')
+preflight_portable_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_PORTABLE__')
+preflight_portable_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_PORTABLE_HASH__')
+preflight_portable_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_PORTABLE_VERSION__')
+preflight_rejected_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_REJECTED_HASH__')
+preflight_remote_target=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_TARGET__')
+case "$preflight_remote_target" in
+  x86_64-unknown-linux-musl | aarch64-unknown-linux-musl | x86_64-apple-darwin | aarch64-apple-darwin | unsupported) ;;
+  *) die "DevPod returned an invalid binary target" ;;
+esac
 
 validate_single_line "remote OS" "$preflight_remote_os"
 validate_single_line "remote architecture" "$preflight_remote_arch"
@@ -971,6 +1111,7 @@ remote_version=""
 if [[ -n $requested_remote_codex ]]; then
   [[ -n $preflight_remote_codex ]] || die "remote Codex executable was not found: $requested_remote_codex"
   [[ -n $preflight_remote_version ]] || die "remote Codex lacks --remote or exec-server support"
+  [[ -z $desired_version || $preflight_remote_version == "$desired_version" ]] || die "requested remote Codex does not match --version=$codex_release"
   remote_codex=$preflight_remote_codex
   remote_version=$preflight_remote_version
   debug "using requested remote Codex: $remote_codex ($remote_version)"
@@ -980,27 +1121,31 @@ else
 
   if [[ $sync_mode == never ]]; then
     [[ -n $remote_version ]] || die "compatible Codex was not found in DevPod; install it or remove --sync=never"
+    [[ -z $desired_version || $remote_version == "$desired_version" ]] || die "container Codex does not match --version=$codex_release and --sync=never disables acquisition"
     remote_codex=$discovered_remote_codex
-  elif [[ $sync_mode == auto && -n $remote_version && $remote_version == "$host_version" ]]; then
+  elif [[ $sync_mode == auto && -n $remote_version && $remote_version == "${desired_version:-$host_version}" ]]; then
     remote_codex=$discovered_remote_codex
   else
     [[ -n $preflight_remote_os && -n $preflight_remote_arch ]] || die "could not detect the DevPod platform"
 
     if sync_host_codex "$preflight_remote_os" "$preflight_remote_arch"; then
       remote_codex=$SYNCED_REMOTE_CODEX
-      remote_version=$host_version
-    elif [[ $sync_mode == always ]]; then
-      die "could not synchronize the host Codex binary; use --remote-codex with a compatible container executable"
+      remote_version=$SYNCED_REMOTE_VERSION
+    elif [[ $sync_mode == always || -n $desired_version ]]; then
+      die "could not synchronize Codex; use --remote-codex with a compatible container executable"
     elif [[ -n $remote_version ]]; then
       warn "host is $host_version but DevPod is $remote_version; continuing with the container executable"
       remote_codex=$discovered_remote_codex
     else
-      die "compatible Codex was not found in DevPod and the host binary is not portable to it; install Codex in the container or set CODEX_DEVPOD_REMOTE_CODEX"
+      die "compatible Codex was not found in DevPod and portable setup failed; check the errors above or set CODEX_DEVPOD_REMOTE_CODEX"
     fi
   fi
 fi
 
 validate_single_line "resolved remote Codex path" "$remote_codex"
+if [[ $remote_version != "$host_version" ]]; then
+  warn "host is $host_version; selected DevPod binary is $remote_version (transport versions differ)"
+fi
 debug "workspace: $workspace"
 debug "workdir: $remote_workdir"
 debug "remote Codex: $remote_codex"

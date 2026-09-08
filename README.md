@@ -54,10 +54,9 @@ Required on the host:
 
 The [devcontainer](https://containers.dev/) must provide a POSIX-compatible
 shell and common base utilities such as `grep`, `sed`, `tail`, `tr`, `uname`,
-`id`, `mkdir`, `chmod`, `mv`, and `cat`. It must also ultimately have a
-compatible Codex executable: either install Codex in the image, or allow the
-wrapper to cache the standalone host binary when the host and container OS and
-architecture match.
+`id`, `mkdir`, `mktemp`, `chmod`, `mv`, `ln`, and `cat`. Codex need not be
+preinstalled: the wrapper probes the host binary in the container and can
+download an official portable build on the host when that binary cannot run.
 
 > Real DevPod execution on macOS has not been tested yet. The wrapper targets
 > the bundled Bash 3.2 and is covered by the `macos-latest` CI job.
@@ -66,7 +65,8 @@ Conditional and optional dependencies:
 
 | Dependency | When it is used | Fallback or way to avoid it |
 | --- | --- | --- |
-| `curl` | One-line installation or update | Clone or download the repository and run `./install.sh` |
+| `curl` | One-line installation/update and automatic portable Codex downloads | Use an existing compatible binary or verified download cache |
+| `python3` | Validating release metadata, SHA-256 and safely extracting portable downloads on the host | Use an existing compatible binary with `--sync=never` |
 | OpenSSH client with `ssh -G` | Automatic `workdir` detection for an explicitly named DevPod workspace | Run without `WORKSPACE` from a project containing `.devcontainer`, or pass `--workdir` |
 | `python3` or `python` | Selecting free local ports | Bash chooses and probes random high ports |
 | `nc` | Checking whether a local TCP port is open | Bash `/dev/tcp` support |
@@ -80,12 +80,13 @@ causes it to use a fallback.
 
 Docker and Podman are not direct dependencies of this wrapper; DevPod uses the
 runtime required by its configured provider. `jq` and Node.js are not required.
-Git is only needed for clone-based installation, and `curl` only for streamed
-installation or updates; neither is needed at runtime.
+Git is only needed for clone-based installation. Portable acquisition needs
+`curl` and Python 3 on the host; it adds no container libraries or privileges.
 
-Running `tests/test.sh` requires Bash, Python 3, `cmp`, and either `sha256sum` or
-`shasum`. DevPod and Codex are mocked by the test suite, and Docker/Podman are
-not needed for the normal tests.
+Running `tests/test.sh` requires Bash, Python 3, a C compiler (`cc`) for native
+fixtures, `cmp`, and either `sha256sum` or `shasum`. DevPod and downloads are
+mocked; binary setup commands run in a local POSIX shell. Docker/Podman are
+not needed for these tests.
 
 ## Install
 
@@ -134,6 +135,8 @@ codex-devpod -- --model gpt-5.6-sol
 
 codex-devpod my-workspace
 codex-devpod --workdir /workspace my-workspace
+codex-devpod --version=latest my-workspace
+codex-devpod --version=rust-v0.153.4 my-workspace
 codex-devpod my-workspace -- --model gpt-5.6-sol
 
 codex-devpod my-workspace resume SESSION_ID
@@ -175,12 +178,28 @@ start configured DevPod services. If the alias is unavailable (for example,
 when passing a folder instead of a workspace name), specify `--workdir`
 explicitly.
 
-The wrapper uses a compatible Codex already in the container when possible. On
-matching host and container platforms, it can cache the standalone host binary
-in the container to keep both protocol versions identical. Only the executable
-is copied—never credentials. For a different OS, architecture, or libc, install
-Codex in the container and set `CODEX_DEVPOD_REMOTE_CODEX` if it is not on
-`PATH`.
+The wrapper uses compatible container binaries and caches when possible. If
+the host executable cannot run in the container, it downloads the **latest
+official stable Codex release** for the container target (Linux musl or macOS,
+x86_64 or ARM64). A version difference from the host is reported. GitHub release
+asset SHA-256 digests verify archives before extraction; transferred binaries
+must pass checksum, version and transport capability checks before publication.
+Failed host probes are remembered so the same broken build is not uploaded again.
+
+Downloads are cached by resolved version and target under
+`${XDG_CACHE_HOME:-$HOME/.cache}/codex-devpod/downloads`; container binaries use
+the corresponding `codex-devpod/bin` cache. Normal startup reuses a working
+portable cache without network access. `--sync=always` retries synchronization
+and refreshes the latest release when portable fallback is needed; if the
+release lookup is offline, an available verified download can be reused with a
+warning. `--sync=never` and `--remote-codex PATH` disable acquisition. Only
+executables are transferred; authentication remains on the host.
+
+Use `--version=rust-v0.153.4` (or `--version=0.153.4`) to require a specific
+release instead of the default `latest` portable fallback. Pins never fall back
+to a different version; an explicit remote path or `--sync=never` must already
+provide that version. Latest and pinned selections have separate cache pointers.
+Bare `--version` or `-V` prints the wrapper version.
 
 Configuration precedence is CLI option, then environment variable, then
 automatic detection/default:
@@ -191,6 +210,7 @@ automatic detection/default:
 | `CODEX_DEVPOD_WORKDIR`          | Absolute container working directory                  | Auto-detected                   |
 | `CODEX_DEVPOD_REMOTE_CODEX`     | Container Codex command or path; disables sync        | Auto-detected                   |
 | `CODEX_DEVPOD_SYNC`             | Remote Codex sync mode: `auto`, `always`, or `never`  | `auto`                          |
+| `CODEX_DEVPOD_VERSION`          | Portable release: `latest`, release tag, or version | `latest`                        |
 | `CODEX_DEVPOD_CODEX`            | Host Codex command or path                            | `codex`                         |
 | `CODEX_DEVPOD_HOST_BINARY`      | Standalone host binary used for sync                  | Resolved host Codex executable  |
 | `CODEX_DEVPOD_DEVPOD`           | DevPod command or path                                | `devpod`                        |
