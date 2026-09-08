@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly PROGRAM_NAME="codex-devpod"
-readonly PROGRAM_VERSION="0.1.1"
+readonly PROGRAM_VERSION="0.1.2"
 readonly ANSI_RESET=$'\033[0m'
 readonly ANSI_BLUE=$'\033[34m'
 readonly ANSI_ORANGE=$'\033[38;5;208m'
