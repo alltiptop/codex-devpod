@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 
-set -euo pipefail
+set -Eeuo pipefail
+trap 'printf "FAIL: %s:%s: %s\n" "${BASH_SOURCE[0]}" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
-project_root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+project_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 subject="$project_root/bin/codex-devpod"
 installer="$project_root/install.sh"
 test_root=$(mktemp -d "${TMPDIR:-/tmp}/codex-devpod-test.XXXXXX")
-test_root=$(CDPATH= cd -- "$test_root" && pwd -P)
+test_root=$(CDPATH='' cd -- "$test_root" && pwd -P)
 
 cleanup() {
   rm -rf "$test_root"
@@ -52,14 +53,15 @@ free_port() {
 
 bash -n "$subject"
 sh -n "$installer"
+/bin/bash "$project_root/tests/remote-scripts.sh"
 
 if command -v ssh >/dev/null 2>&1; then
   ssh -G -F /dev/null codex-devpod.invalid >/dev/null 2>&1 || fail "host OpenSSH does not support config inspection"
 fi
 
-[[ $($subject --version) == "codex-devpod 0.1.2" ]] || fail "unexpected version output"
+[[ $($subject --version) == "codex-devpod 0.1.3" ]] || fail "unexpected version output"
 installer_version=$(sed -n 's/^program_version=//p' "$installer")
-[[ $installer_version == 0.1.2 ]] || fail "installer version does not match the wrapper version"
+[[ $installer_version == 0.1.3 ]] || fail "installer version does not match the wrapper version"
 $subject --help | grep -F 'Run host-authenticated Codex' >/dev/null || fail "help output is missing"
 
 if $subject --sync invalid demo >/dev/null 2>&1; then
@@ -122,7 +124,7 @@ import signal
 import sys
 import time
 
-answer, output_path, script_path = sys.argv[1:]
+answer, output_path, script_path, *command = sys.argv[1:]
 script = os.open(script_path, os.O_RDONLY)
 pid, master = pty.fork()
 
@@ -130,7 +132,8 @@ if pid == 0:
     os.dup2(script, 0)
     if script != 0:
         os.close(script)
-    os.execve("/bin/sh", ["sh"], os.environ.copy())
+    command = command or ["/bin/sh"]
+    os.execve(command[0], command, os.environ.copy())
 
 os.close(script)
 chunks = []
@@ -142,7 +145,7 @@ while True:
     if remaining <= 0:
         os.kill(pid, signal.SIGTERM)
         os.waitpid(pid, 0)
-        raise SystemExit("streamed installer timed out")
+        raise SystemExit("interactive prompt timed out")
 
     readable, _, _ = select.select([master], [], [], remaining)
     if not readable:
@@ -158,7 +161,8 @@ while True:
         break
 
     chunks.append(chunk)
-    if not answered and b"Continue? [y/N]" in b"".join(chunks):
+    prompt = b"Update? [y/N]" if command else b"Continue? [y/N]"
+    if not answered and prompt in b"".join(chunks):
         os.write(master, (answer + "\n").encode())
         answered = True
 
@@ -168,7 +172,7 @@ with open(output_path, "wb") as output:
     output.write(b"".join(chunks))
 
 if not answered:
-    raise SystemExit("streamed installer did not ask for confirmation")
+    raise SystemExit("interactive command did not ask for confirmation")
 if os.WIFEXITED(wait_status):
     raise SystemExit(os.WEXITSTATUS(wait_status))
 raise SystemExit(128 + os.WTERMSIG(wait_status))
@@ -469,14 +473,18 @@ cat >"$test_root/bin/curl" <<'MOCK_CURL'
 #!/bin/sh
 set -eu
 
-output=
-url=
+output=''
+url=''
+connect_timeout=''
+max_time=''
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o | --output)
       output=$2
       shift 2
       ;;
+    --connect-timeout) connect_timeout=$2; shift 2 ;;
+    --max-time) max_time=$2; shift 2 ;;
     -*) shift ;;
     *)
       url=$1
@@ -487,36 +495,55 @@ done
 
 printf '%s\n' "$url" >>"$MOCK_CURL_LOG"
 [ "${MOCK_CURL_FAIL:-0}" != 1 ] || exit 22
-[ -n "$output" ] || exit 64
-cp "$MOCK_CURL_SOURCE" "$output"
+case "$url" in
+  https://api.github.com/repos/openai/codex/releases/*)
+    [ "$connect_timeout" = 5 ] && [ "$max_time" = 5 ] || exit 66
+    cat "$MOCK_RELEASE_JSON" ;;
+  https://github.com/openai/codex/releases/download/*)
+    cp "$MOCK_RELEASE_ARCHIVE" "$output" ;;
+  *)
+    [ -n "$output" ] || exit 64
+    cp "$MOCK_CURL_SOURCE" "$output" ;;
+esac
 MOCK_CURL
 
 chmod 0755 "$test_root/bin/codex" "$test_root/bin/devpod" "$test_root/bin/ssh" "$test_root/bin/curl"
 
-# Stop just after binary selection, before opening sockets or starting servers.
-check_release_selection() {
-  local expected=$1
-  shift
-  local output=$test_root/release-selection.log
-  if PATH="$test_root/bin:$PATH" \
-    MOCK_CODEX_LOG="$codex_log" MOCK_DEVPOD_LOG="$devpod_log" \
-    CODEX_DEVPOD_CODEX="$test_root/bin/codex" CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
-    CODEX_DEVPOD_VERSION=rust-v8.8.8 CODEX_DEVPOD_LOCAL_EXEC_PORT=invalid \
-    "$subject" --workdir /workspace "$@" demo-workspace > "$output" 2>&1; then
-    fail 'selection fixture unexpectedly launched Codex'
+# Direct function tests do not depend on the executable startup order.
+# shellcheck source=tests/unit.sh
+source "$project_root/tests/unit.sh"
+# shellcheck source=tests/update-policy.sh
+source "$project_root/tests/update-policy.sh"
+
+# Invalid local settings must fail before probing Codex, SSH, or DevPod.
+for setting in \
+  CODEX_DEVPOD_LOCAL_EXEC_PORT=invalid \
+  CODEX_DEVPOD_LOCAL_APP_PORT=70000 \
+  CODEX_DEVPOD_REMOTE_EXEC_PORT=18446744073709553664 \
+  CODEX_DEVPOD_TIMEOUT=999999999999999999999 \
+  CODEX_DEVPOD_WORKDIR=relative \
+  CODEX_HOME=relative; do
+  if env PATH="$test_root/bin:$PATH" \
+    MOCK_CODEX_LOG="$codex_log" MOCK_DEVPOD_LOG="$devpod_log" MOCK_SSH_LOG="$ssh_log" \
+    "$setting" "$subject" demo-workspace >"$test_root/invalid-config.log" 2>&1; then
+    fail "invalid setting accepted: $setting"
   fi
-  assert_contains "$output" "$expected"
-}
-check_release_selection 'CODEX_DEVPOD_LOCAL_EXEC_PORT must be an integer' --version=latest
-check_release_selection 'CODEX_DEVPOD_LOCAL_EXEC_PORT must be an integer' --version=9.9.9 --sync=never
-check_release_selection 'CODEX_DEVPOD_LOCAL_EXEC_PORT must be an integer' --version=rust-v9.9.9 --remote-codex /remote/bin/codex --sync=always
-check_release_selection 'does not match --version=rust-v8.8.8' --sync=never
-check_release_selection 'does not match --version=rust-v8.8.8' --remote-codex /remote/bin/codex
-check_release_selection '--version= must be latest or a Codex release tag' --version=../bad
-check_release_selection '--version requires a value' --version=
-# Keep the existing connection-count assertions independent of selection tests.
-: > "$devpod_log"
-: > "$codex_log"
+  assert_contains "$test_root/invalid-config.log" 'codex-devpod: error:'
+done
+if CODEX_DEVPOD_LOCAL_EXEC_PORT=02048 CODEX_DEVPOD_LOCAL_APP_PORT=2048 \
+  "$subject" demo-workspace >"$test_root/invalid-config.log" 2>&1; then
+  fail 'equal local ports accepted'
+fi
+assert_contains "$test_root/invalid-config.log" 'ports must differ'
+for log_file in "$devpod_log" "$codex_log" "$ssh_log"; do
+  [[ ! -s $log_file ]] || fail 'invalid configuration triggered an external command'
+done
+for release in '../bad' ''; do
+  if "$subject" "--version=$release" demo-workspace >"$test_root/invalid-config.log" 2>&1; then
+    fail 'invalid release accepted'
+  fi
+  assert_contains "$test_root/invalid-config.log" '--version'
+done
 
 local_exec_port=$(free_port)
 local_app_port=$(free_port)
@@ -542,28 +569,28 @@ host_launch_cwd=$(pwd -P)
 
 secret_value='must-not-cross-the-devpod-boundary'
 PATH="$test_root/bin:$PATH" \
-CODEX_HOME="$host_codex_home" \
-MOCK_CODEX_LOG="$codex_log" \
-MOCK_DEVPOD_LOG="$devpod_log" \
-MOCK_SSH_LOG="$ssh_log" \
-MOCK_LISTENER="$listener" \
-MOCK_HOST_CODEX_MARKER=global-marker \
-MOCK_EXPECT_MCP_CWD="$host_launch_cwd" \
-OPENAI_API_KEY="$secret_value" \
-CODEX_API_KEY="$secret_value" \
-CODEX_ACCESS_TOKEN="$secret_value" \
-CODEX_REMOTE_TOKEN="$secret_value" \
-OPENAI_IDENTITY_TOKEN_FILE="$secret_value" \
-OPENAI_FEDERATION_RULE_ID="$secret_value" \
-CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
-CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
-CODEX_DEVPOD_REMOTE_CODEX=/remote/bin/codex \
-CODEX_DEVPOD_CONTEXT=test-context \
-CODEX_DEVPOD_LOCAL_EXEC_PORT="$local_exec_port" \
-CODEX_DEVPOD_LOCAL_APP_PORT="$local_app_port" \
-CODEX_DEVPOD_REMOTE_EXEC_PORT="$remote_exec_port" \
-CODEX_DEVPOD_TIMEOUT=5 \
-"$subject" demo-workspace 2>"$startup_log"
+  CODEX_HOME="$host_codex_home" \
+  MOCK_CODEX_LOG="$codex_log" \
+  MOCK_DEVPOD_LOG="$devpod_log" \
+  MOCK_SSH_LOG="$ssh_log" \
+  MOCK_LISTENER="$listener" \
+  MOCK_HOST_CODEX_MARKER=global-marker \
+  MOCK_EXPECT_MCP_CWD="$host_launch_cwd" \
+  OPENAI_API_KEY="$secret_value" \
+  CODEX_API_KEY="$secret_value" \
+  CODEX_ACCESS_TOKEN="$secret_value" \
+  CODEX_REMOTE_TOKEN="$secret_value" \
+  OPENAI_IDENTITY_TOKEN_FILE="$secret_value" \
+  OPENAI_FEDERATION_RULE_ID="$secret_value" \
+  CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
+  CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
+  CODEX_DEVPOD_REMOTE_CODEX=/remote/bin/codex \
+  CODEX_DEVPOD_CONTEXT=test-context \
+  CODEX_DEVPOD_LOCAL_EXEC_PORT="$local_exec_port" \
+  CODEX_DEVPOD_LOCAL_APP_PORT="$local_app_port" \
+  CODEX_DEVPOD_REMOTE_EXEC_PORT="$remote_exec_port" \
+  CODEX_DEVPOD_TIMEOUT=5 \
+  "$subject" demo-workspace 2>"$startup_log"
 
 assert_contains "$startup_log" 'checking DevPod (first setup can take some time)'
 assert_contains "$startup_log" 'checks: pwd; cache path; uname; command -v codex; codex --version; SHA-256 when syncing'
@@ -612,21 +639,21 @@ executed_remote_port=$(free_port)
 devpod_calls_before=$(devpod_call_count)
 
 PATH="$test_root/bin:$PATH" \
-HOME="$executed_home" \
-XDG_CACHE_HOME= \
-MOCK_CODEX_LOG="$codex_log" \
-MOCK_DEVPOD_LOG="$devpod_log" \
-MOCK_SSH_LOG="$ssh_log" \
-MOCK_LISTENER="$listener" \
-MOCK_EXECUTE_PREFLIGHT=1 \
-CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
-CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
-CODEX_DEVPOD_REMOTE_CODEX="$test_root/bin/codex" \
-CODEX_DEVPOD_LOCAL_EXEC_PORT="$executed_exec_port" \
-CODEX_DEVPOD_LOCAL_APP_PORT="$executed_app_port" \
-CODEX_DEVPOD_REMOTE_EXEC_PORT="$executed_remote_port" \
-CODEX_DEVPOD_TIMEOUT=5 \
-"$subject" --workdir "$executed_workdir" demo-workspace -- --model executed-preflight
+  HOME="$executed_home" \
+  XDG_CACHE_HOME='' \
+  MOCK_CODEX_LOG="$codex_log" \
+  MOCK_DEVPOD_LOG="$devpod_log" \
+  MOCK_SSH_LOG="$ssh_log" \
+  MOCK_LISTENER="$listener" \
+  MOCK_EXECUTE_PREFLIGHT=1 \
+  CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
+  CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
+  CODEX_DEVPOD_REMOTE_CODEX="$test_root/bin/codex" \
+  CODEX_DEVPOD_LOCAL_EXEC_PORT="$executed_exec_port" \
+  CODEX_DEVPOD_LOCAL_APP_PORT="$executed_app_port" \
+  CODEX_DEVPOD_REMOTE_EXEC_PORT="$executed_remote_port" \
+  CODEX_DEVPOD_TIMEOUT=5 \
+  "$subject" --workdir "$executed_workdir" demo-workspace -- --model executed-preflight
 
 [[ $(devpod_call_count) == $((devpod_calls_before + 3)) ]] || fail "executed POSIX preflight used unexpected DevPod connections"
 assert_contains "$codex_log" 'executed-preflight'
@@ -653,18 +680,18 @@ devpod_calls_before=$(devpod_call_count)
 (
   cd "$local_project/src/nested"
   PATH="$test_root/bin:$PATH" \
-  MOCK_CODEX_LOG="$codex_log" \
-  MOCK_DEVPOD_LOG="$devpod_log" \
-  MOCK_SSH_LOG="$ssh_log" \
-  MOCK_LISTENER="$listener" \
-  CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
-  CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
-  CODEX_DEVPOD_REMOTE_CODEX=/remote/bin/codex \
-  CODEX_DEVPOD_LOCAL_EXEC_PORT="$inferred_exec_port" \
-  CODEX_DEVPOD_LOCAL_APP_PORT="$inferred_app_port" \
-  CODEX_DEVPOD_REMOTE_EXEC_PORT="$inferred_remote_port" \
-  CODEX_DEVPOD_TIMEOUT=5 \
-  "$subject" -- --model inferred-model
+    MOCK_CODEX_LOG="$codex_log" \
+    MOCK_DEVPOD_LOG="$devpod_log" \
+    MOCK_SSH_LOG="$ssh_log" \
+    MOCK_LISTENER="$listener" \
+    CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
+    CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
+    CODEX_DEVPOD_REMOTE_CODEX=/remote/bin/codex \
+    CODEX_DEVPOD_LOCAL_EXEC_PORT="$inferred_exec_port" \
+    CODEX_DEVPOD_LOCAL_APP_PORT="$inferred_app_port" \
+    CODEX_DEVPOD_REMOTE_EXEC_PORT="$inferred_remote_port" \
+    CODEX_DEVPOD_TIMEOUT=5 \
+    "$subject" -- --model inferred-model
 )
 
 assert_contains "$devpod_log" "$local_project"
@@ -679,6 +706,26 @@ printf '\177ELFmock-codex-binary\n' >"$sync_binary"
 chmod 0755 "$sync_binary"
 sync_hash=$(file_sha256 "$sync_binary")
 
+# Release metadata and archive used by the full mocked transport runs.
+export MOCK_CURL_LOG="$test_root/releases.log"
+export MOCK_RELEASE_JSON="$test_root/release.json"
+export MOCK_RELEASE_ARCHIVE="$test_root/release.tar.gz"
+export XDG_CACHE_HOME="$test_root/download-cache"
+python3 - "$sync_binary" "$MOCK_RELEASE_JSON" "$MOCK_RELEASE_ARCHIVE" <<'PY_RELEASE'
+import hashlib, io, json, pathlib, platform, sys, tarfile
+binary, metadata, archive = map(pathlib.Path, sys.argv[1:])
+arch = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64"}[platform.machine()]
+target = arch + ("-apple-darwin" if platform.system() == "Darwin" else "-unknown-linux-musl")
+name = "codex-" + target
+with tarfile.open(archive, "w:gz") as bundle:
+    member = tarfile.TarInfo(name)
+    member.size = binary.stat().st_size
+    bundle.addfile(member, io.BytesIO(binary.read_bytes()))
+metadata.write_text(json.dumps({"tag_name": "rust-v9.9.9", "draft": False, "prerelease": False, "assets": [{
+    "name": name + ".tar.gz", "digest": "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest(),
+    "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v9.9.9/" + name + ".tar.gz"}]}))
+PY_RELEASE
+
 cached_exec_port=$(free_port)
 cached_app_port=$(free_port)
 while [[ $cached_app_port == "$cached_exec_port" ]]; do
@@ -689,24 +736,24 @@ cached_log="$test_root/cached-startup.log"
 devpod_calls_before=$(devpod_call_count)
 
 PATH="$test_root/bin:$PATH" \
-MOCK_CODEX_LOG="$codex_log" \
-MOCK_DEVPOD_LOG="$devpod_log" \
-MOCK_SSH_LOG="$ssh_log" \
-MOCK_LISTENER="$listener" \
-MOCK_REMOTE_CODEX_VERSION='codex-cli 8.8.8' \
-MOCK_CACHED_CODEX_HASH="$sync_hash" \
-MOCK_CACHED_CODEX_VERSION='codex-cli 9.9.9' \
-CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
-CODEX_DEVPOD_HOST_BINARY="$sync_binary" \
-CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
-CODEX_DEVPOD_LOCAL_EXEC_PORT="$cached_exec_port" \
-CODEX_DEVPOD_LOCAL_APP_PORT="$cached_app_port" \
-CODEX_DEVPOD_REMOTE_EXEC_PORT="$cached_remote_port" \
-CODEX_DEVPOD_TIMEOUT=5 \
-"$subject" --debug --workdir /workspace demo-workspace -- --model cached-model 2>"$cached_log"
+  MOCK_CODEX_LOG="$codex_log" \
+  MOCK_DEVPOD_LOG="$devpod_log" \
+  MOCK_SSH_LOG="$ssh_log" \
+  MOCK_LISTENER="$listener" \
+  MOCK_REMOTE_CODEX_VERSION='codex-cli 8.8.8' \
+  MOCK_CACHED_CODEX_HASH="$sync_hash" \
+  MOCK_CACHED_CODEX_VERSION='codex-cli 9.9.9' \
+  CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
+  CODEX_DEVPOD_HOST_BINARY="$sync_binary" \
+  CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
+  CODEX_DEVPOD_LOCAL_EXEC_PORT="$cached_exec_port" \
+  CODEX_DEVPOD_LOCAL_APP_PORT="$cached_app_port" \
+  CODEX_DEVPOD_REMOTE_EXEC_PORT="$cached_remote_port" \
+  CODEX_DEVPOD_TIMEOUT=5 \
+  "$subject" --debug --workdir /workspace demo-workspace -- --model cached-model 2>"$cached_log"
 
 [[ $(devpod_call_count) == $((devpod_calls_before + 3)) ]] || fail "cached synchronized Codex used unexpected DevPod connections"
-assert_contains "$cached_log" 'debug: using cached host Codex binary'
+assert_contains "$cached_log" 'container Codex is already current'
 assert_not_contains "$cached_log" 'caching codex-cli'
 
 cold_exec_port=$(free_port)
@@ -719,28 +766,28 @@ cold_log="$test_root/cold-startup.log"
 devpod_calls_before=$(devpod_call_count)
 
 PATH="$test_root/bin:$PATH" \
-MOCK_CODEX_LOG="$codex_log" \
-MOCK_DEVPOD_LOG="$devpod_log" \
-MOCK_SSH_LOG="$ssh_log" \
-MOCK_LISTENER="$listener" \
-MOCK_REMOTE_CODEX_VERSION='codex-cli 8.8.8' \
-MOCK_REMOTE_GZIP=no \
-MOCK_INSTALLED_HASH="$sync_hash" \
-MOCK_INSTALLED_VERSION='codex-cli 9.9.9' \
-OPENAI_API_KEY="$secret_value" \
-CODEX_API_KEY="$secret_value" \
-CODEX_ACCESS_TOKEN="$secret_value" \
-CODEX_REMOTE_TOKEN="$secret_value" \
-OPENAI_IDENTITY_TOKEN_FILE="$secret_value" \
-OPENAI_FEDERATION_RULE_ID="$secret_value" \
-CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
-CODEX_DEVPOD_HOST_BINARY="$sync_binary" \
-CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
-CODEX_DEVPOD_LOCAL_EXEC_PORT="$cold_exec_port" \
-CODEX_DEVPOD_LOCAL_APP_PORT="$cold_app_port" \
-CODEX_DEVPOD_REMOTE_EXEC_PORT="$cold_remote_port" \
-CODEX_DEVPOD_TIMEOUT=5 \
-"$subject" --workdir /workspace demo-workspace -- --model cold-model 2>"$cold_log"
+  MOCK_CODEX_LOG="$codex_log" \
+  MOCK_DEVPOD_LOG="$devpod_log" \
+  MOCK_SSH_LOG="$ssh_log" \
+  MOCK_LISTENER="$listener" \
+  MOCK_REMOTE_CODEX_VERSION='codex-cli 8.8.8' \
+  MOCK_REMOTE_GZIP=no \
+  MOCK_INSTALLED_HASH="$sync_hash" \
+  MOCK_INSTALLED_VERSION='codex-cli 9.9.9' \
+  OPENAI_API_KEY="$secret_value" \
+  CODEX_API_KEY="$secret_value" \
+  CODEX_ACCESS_TOKEN="$secret_value" \
+  CODEX_REMOTE_TOKEN="$secret_value" \
+  OPENAI_IDENTITY_TOKEN_FILE="$secret_value" \
+  OPENAI_FEDERATION_RULE_ID="$secret_value" \
+  CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
+  CODEX_DEVPOD_HOST_BINARY="$sync_binary" \
+  CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
+  CODEX_DEVPOD_LOCAL_EXEC_PORT="$cold_exec_port" \
+  CODEX_DEVPOD_LOCAL_APP_PORT="$cold_app_port" \
+  CODEX_DEVPOD_REMOTE_EXEC_PORT="$cold_remote_port" \
+  CODEX_DEVPOD_TIMEOUT=5 \
+  "$subject" --sync=always --workdir /workspace demo-workspace -- --model cold-model 2>"$cold_log"
 
 [[ $(devpod_call_count) == $((devpod_calls_before + 4)) ]] || fail "first Codex setup used unexpected extra DevPod connections"
 assert_contains "$cold_log" 'caching codex-cli 9.9.9 inside DevPod; this can take some time'
@@ -750,7 +797,7 @@ assert_not_contains "$devpod_log" "$secret_value"
 
 fallback_bin="$test_root/fallback-bin"
 mkdir -p "$fallback_bin"
-for command_name in bash awk grep ln mkdir mktemp od rm rmdir sed sleep tail tr uname; do
+for command_name in bash awk cat grep ln mkdir mktemp od rm rmdir sed sleep tail tr uname; do
   command_path=$(command -v "$command_name") || fail "required test command was not found: $command_name"
   ln -s "$command_path" "$fallback_bin/$command_name"
 done
@@ -760,28 +807,28 @@ python_executable=$(command -v python3) || fail "python3 is required for tests"
 fallback_log="$test_root/fallback.log"
 
 PATH="$fallback_bin" \
-MOCK_PYTHON="$python_executable" \
-MOCK_CODEX_LOG="$codex_log" \
-MOCK_DEVPOD_LOG="$devpod_log" \
-MOCK_SSH_LOG="$ssh_log" \
-MOCK_LISTENER="$listener" \
-MOCK_REMOTE_CODEX_VERSION='codex-cli 8.8.8' \
-CODEX_DEVPOD_CODEX="$fallback_bin/codex" \
-CODEX_DEVPOD_HOST_BINARY="$sync_binary" \
-CODEX_DEVPOD_DEVPOD="$fallback_bin/devpod" \
-CODEX_DEVPOD_TIMEOUT=5 \
-"$subject" --workdir /workspace demo-workspace -- --model fallback-model 2>"$fallback_log"
+  MOCK_PYTHON="$python_executable" \
+  MOCK_CODEX_LOG="$codex_log" \
+  MOCK_DEVPOD_LOG="$devpod_log" \
+  MOCK_SSH_LOG="$ssh_log" \
+  MOCK_LISTENER="$listener" \
+  MOCK_REMOTE_CODEX_VERSION='codex-cli 8.8.8' \
+  CODEX_DEVPOD_CODEX="$fallback_bin/codex" \
+  CODEX_DEVPOD_HOST_BINARY="$sync_binary" \
+  CODEX_DEVPOD_DEVPOD="$fallback_bin/devpod" \
+  CODEX_DEVPOD_TIMEOUT=5 \
+  "$subject" --workdir /workspace demo-workspace -- --model fallback-model 2>"$fallback_log"
 
 assert_contains "$fallback_log" 'warning: python3/python not found; using random high-port probing fallback'
 assert_contains "$fallback_log" 'warning: nc not found; using Bash /dev/tcp fallback for local port checks'
 assert_contains "$fallback_log" 'warning: openssl not found; using /dev/urandom with od fallback for token generation'
-assert_contains "$fallback_log" 'warning: sha256sum/shasum not found; skipping host Codex synchronization'
+assert_contains "$fallback_log" 'keeping existing codex-cli 8.8.8'
 assert_not_contains "$fallback_log" "$ansi_escape"
 
 no_devcontainer="$test_root/no-devcontainer"
 mkdir -p "$no_devcontainer"
 no_devcontainer_warning="$test_root/no-devcontainer-warning.log"
-if (cd "$no_devcontainer" && "$subject" > /dev/null 2>"$no_devcontainer_warning"); then
+if (cd "$no_devcontainer" && "$subject" >/dev/null 2>"$no_devcontainer_warning"); then
   fail "a missing local devcontainer was accepted without WORKSPACE"
 fi
 assert_contains "$no_devcontainer_warning" 'warning: no devcontainer configuration found'
@@ -796,10 +843,10 @@ color_warning_log="$test_root/color-warning.log"
 color_error_log="$test_root/color-error.log"
 no_color_log="$test_root/no-color.log"
 
-NO_COLOR= python3 "$pty_capture" "$color_warning_log" "$no_devcontainer" "$subject"
+NO_COLOR='' python3 "$pty_capture" "$color_warning_log" "$no_devcontainer" "$subject"
 assert_contains "$color_warning_log" "${ansi_blue}codex-devpod:${ansi_reset} ${ansi_orange}warning:"
 
-NO_COLOR= python3 "$pty_capture" "$color_error_log" "$project_root" "$subject" --sync invalid demo
+NO_COLOR='' python3 "$pty_capture" "$color_error_log" "$project_root" "$subject" --sync invalid demo
 assert_contains "$color_error_log" "${ansi_blue}codex-devpod:${ansi_reset} ${ansi_red}error:"
 
 NO_COLOR=1 python3 "$pty_capture" "$no_color_log" "$no_devcontainer" "$subject"
@@ -812,11 +859,40 @@ if PATH="$test_root/bin:$PATH" \
   MOCK_SSH_LOG="$ssh_log" \
   CODEX_DEVPOD_CODEX="$test_root/bin/codex" \
   CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
-  "$subject" missing-workspace > /dev/null 2>"$warning_log"; then
+  "$subject" missing-workspace >/dev/null 2>"$warning_log"; then
   fail "missing SSH alias was accepted without an explicit workdir"
 fi
 assert_contains "$warning_log" 'warning: could not detect the working directory'
 assert_contains "$warning_log" '--workdir /absolute/path'
+
+# The update prompt uses the controlling terminal and preserves piped stdin.
+prompt_script="$test_root/update-prompt.sh"
+prompt_input="$test_root/prompt-input"
+printf '%s\n' 'untouched-stdin' >"$prompt_input"
+cat >"$prompt_script" <<'PROMPT_SH'
+#!/bin/bash
+set -eu
+source "$1"
+initialize_program
+remote_version='codex-cli 9.9.9'
+latest_version='codex-cli 10.0.0'
+exec 0<"$2"
+if confirm_codex_update; then printf '%s\n' 'selected-update'; else printf '%s\n' 'selected-existing'; fi
+IFS= read -r remaining
+[ "$remaining" = untouched-stdin ]
+PROMPT_SH
+for answer in y n ''; do
+  prompt_log="$test_root/prompt-${answer:-default}.log"
+  python3 "$stream_install_capture" "$answer" "$prompt_log" "$prompt_script" /bin/bash "$prompt_script" "$subject" "$prompt_input"
+  if [[ $answer == y ]]; then
+    assert_contains "$prompt_log" 'selected-update'
+  else
+    assert_contains "$prompt_log" 'selected-existing'
+  fi
+done
+python3 "$no_tty_capture" y "$test_root/prompt-no-tty.log" /bin/bash "$prompt_script" "$subject" "$prompt_input"
+assert_contains "$test_root/prompt-no-tty.log" 'selected-existing'
+assert_contains "$test_root/prompt-no-tty.log" '--sync=always'
 
 install_dir="$test_root/install-bin"
 install_log="$test_root/install.log"
@@ -853,9 +929,9 @@ PATH="$test_root/bin:$PATH" \
   python3 "$stream_install_capture" y "$remote_install_log" "$installer"
 assert_contains "$remote_install_log" "codex-devpod is not installed at $remote_install_dir/codex-devpod and will be installed."
 assert_contains "$remote_install_log" 'Continue? [y/N]'
-assert_contains "$remote_install_log" 'Downloading codex-devpod 0.1.2'
+assert_contains "$remote_install_log" 'Downloading codex-devpod 0.1.3'
 assert_contains "$remote_install_log" "Installed $remote_install_dir/codex-devpod"
-assert_contains "$remote_curl_log" 'https://raw.githubusercontent.com/alltiptop/codex-devpod/v0.1.2/bin/codex-devpod'
+assert_contains "$remote_curl_log" 'https://raw.githubusercontent.com/alltiptop/codex-devpod/v0.1.3/bin/codex-devpod'
 cmp -s "$subject" "$remote_install_dir/codex-devpod" || fail "streamed installer did not install the downloaded wrapper"
 
 remote_update_log="$test_root/remote-update.log"
@@ -877,7 +953,7 @@ if PATH="$test_root/bin:$PATH" \
   python3 "$stream_install_capture" y "$remote_failure_log" "$installer"; then
   fail "streamed installer accepted a failed download"
 fi
-assert_contains "$remote_failure_log" 'failed to download codex-devpod 0.1.2'
+assert_contains "$remote_failure_log" 'failed to download codex-devpod 0.1.3'
 [[ $(file_sha256 "$remote_install_dir/codex-devpod") == "$remote_before_failure" ]] || fail "failed download changed the installed wrapper"
 
 remote_declined_dir="$test_root/remote-declined-bin"
@@ -903,6 +979,7 @@ fi
 assert_contains "$remote_no_tty_log" 'an interactive terminal is required for streamed installation'
 
 # Exercise real POSIX setup commands against isolated local fixtures.
+# shellcheck source=tests/binary-setup.sh
 source "$project_root/tests/binary-setup.sh"
 
 printf '%s\n' 'All tests passed.'

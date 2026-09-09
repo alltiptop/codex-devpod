@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # Sourced by test.sh; all binaries, downloads and remote files are local fixtures.
-# Globals below are provided by test.sh and consumed by the extracted wrapper functions.
+# Globals below are provided by test.sh and consumed by the sourced wrapper functions.
 # shellcheck disable=SC2034,SC2154
 (
   set -euo pipefail
-  fixture=$test_root/binary-setup
+  unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT
+  fixture="$test_root/binary setup's fixtures"
   mkdir -p "$fixture/bin" "$fixture/remote-home" "$fixture/workspace"
-  awk '/^workspace=""$/ {exit} {print}' "$subject" > "$fixture/functions.sh"
-  awk '/^last_nonempty_line\(\)/ {copy=1} /^if \[\[ -z \$remote_workdir &&/ {copy=0} copy {print}' "$subject" >> "$fixture/functions.sh"
-  # shellcheck source=/dev/null
-  source "$fixture/functions.sh"
+  # shellcheck source=bin/codex-devpod
+  source "$subject"
+  initialize_program
+  initialize_options
   export XDG_CACHE_HOME=$fixture/host-cache
   export FIXTURE_ROOT=$fixture
   export FIXTURE_PROBE_LOG=$fixture/probes.log
   export FIXTURE_CURL_LOG=$fixture/curl.log
-  : > "$FIXTURE_PROBE_LOG"
-  : > "$FIXTURE_CURL_LOG"
-  cat > "$fixture/codex.c" <<'C'
+  export FIXTURE_HASH_LOG=$fixture/hashes.log
+  : >"$FIXTURE_PROBE_LOG"
+  : >"$FIXTURE_CURL_LOG"
+  cat >"$fixture/codex.c" <<'C'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,13 +55,15 @@ C
   cc -O0 "$fixture/codex.c" -o "$fixture/portable"
   cc -O0 -DBAD_HOST "$fixture/codex.c" -o "$fixture/host-bad"
   cc -O0 '-DVERSION="9.9.9"' "$fixture/codex.c" -o "$fixture/host-good"
-  cat > "$fixture/bin/curl" <<'SH'
+  cat >"$fixture/bin/curl" <<'SH'
 #!/bin/sh
 set -eu
-url= output=
+url='' output='' connect_timeout='' max_time=''
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) output=$2; shift 2 ;;
+    --connect-timeout) connect_timeout=$2; shift 2 ;;
+    --max-time) max_time=$2; shift 2 ;;
     https://*) url=$1; shift ;;
     *) shift ;;
   esac
@@ -68,14 +72,16 @@ printf '%s\n' "$url" >> "$FIXTURE_CURL_LOG"
 [ "${FIXTURE_OFFLINE:-0}" != 1 ] || exit 6
 case "$url" in
   https://api.github.com/repos/openai/codex/releases/latest|https://api.github.com/repos/openai/codex/releases/tags/rust-v*)
-    cp "$FIXTURE_ROOT/release.json" "$output" ;;
+    [ "$connect_timeout" = 5 ] && [ "$max_time" = 5 ] || exit 66
+    [ "${FIXTURE_TIMEOUT:-0}" != 1 ] || exit 28
+    cat "$FIXTURE_ROOT/release.json" ;;
   https://github.com/openai/codex/releases/download/rust-v10.0.0/codex-*.tar.gz)
     [ "${FIXTURE_DOWNLOAD_MISSING:-0}" != 1 ] || exit 22
     cp "$FIXTURE_ROOT/archive.tar.gz" "$output" ;;
   *) echo "unexpected URL: $url" >&2; exit 65 ;;
 esac
 SH
-  printf '#!/bin/sh\nexit 127\n' > "$fixture/bin/codex"
+  printf '#!/bin/sh\nexit 127\n' >"$fixture/bin/codex"
   chmod +x "$fixture/bin/codex"
   actual_mv=$(command -v mv)
   actual_sha256=$(command -v sha256sum || true)
@@ -83,7 +89,7 @@ SH
     actual_sha256=$(command -v shasum)
   fi
   export FIXTURE_MV=$actual_mv FIXTURE_SHA256=$actual_sha256
-  cat > "$fixture/bin/mv" <<'SH'
+  cat >"$fixture/bin/mv" <<'SH'
 #!/bin/sh
 set -eu
 if [ "${FIXTURE_PUBLICATION_FAILURE:-0}" = 1 ]; then
@@ -91,9 +97,14 @@ if [ "${FIXTURE_PUBLICATION_FAILURE:-0}" = 1 ]; then
 fi
 exec "$FIXTURE_MV" "$@"
 SH
-  cat > "$fixture/bin/sha256sum" <<'SH'
+  cat >"$fixture/bin/sha256sum" <<'SH'
 #!/bin/sh
 set -eu
+printf '%s\n' "$1" >> "$FIXTURE_HASH_LOG"
+if [ "${FIXTURE_LIBRARY_MISMATCH:-0}" = 1 ] && [ "${FIXTURE_REMOTE:-0}" = 1 ]; then
+  printf '%064d  %s\n' 0 "$1"
+  exit 0
+fi
 if [ "${FIXTURE_TRANSFER_CORRUPT:-0}" = 1 ]; then
   case "$1" in *'.codex-upload.'*/codex) printf '%064d  %s\n' 0 "$1"; exit 0 ;; esac
 fi
@@ -104,10 +115,14 @@ SH
   remote_ssh() {
     local command_string=''
     while (($#)); do
-      case "$1" in --command) command_string=$2; shift 2 ;; *) shift ;; esac
+      case "$1" in --command)
+        command_string=$2
+        shift 2
+        ;;
+      *) shift ;; esac
     done
-    case "$command_string" in *'__CODEX_DEVPOD_INSTALLED_HASH__'*) echo upload >> "$fixture/remote.log" ;; esac
-    (cd "$fixture/workspace" && XDG_CACHE_HOME=$fixture/remote-cache HOME=$fixture/remote-home /bin/sh -c "$command_string")
+    case "$command_string" in *'__CODEX_DEVPOD_INSTALLED_HASH__'*) echo upload >>"$fixture/remote.log" ;; esac
+    (cd "$fixture/workspace" && FIXTURE_REMOTE=1 XDG_CACHE_HOME=$fixture/remote-cache HOME=$fixture/remote-home /bin/sh -c "$command_string")
   }
   host_version='codex-cli 9.9.9'
   host_version_slug=codex-cli_9.9.9
@@ -117,12 +132,14 @@ SH
   codex_release=latest
   desired_version=''
   debug_enabled=1
-  : > "$fixture/remote.log"
+  : >"$fixture/remote.log"
   # Enable cache inspection while ensuring command -v codex finds no fixture.
   requested_remote_codex=''
   refresh_preflight() {
     local output label field variable
     output=$(remote_preflight "$fixture/workspace")
+    preflight_remote_codex=$(tagged_value "$output" '__CODEX_DEVPOD_PREFLIGHT_CODEX__')
+    preflight_remote_version=$(tagged_value "$output" '__CODEX_DEVPOD_PREFLIGHT_CODEX_VERSION__')
     remote_cache=$(tagged_value "$output" '__CODEX_DEVPOD_PREFLIGHT_CACHE__')
     preflight_remote_os=$(tagged_value "$output" '__CODEX_DEVPOD_PREFLIGHT_OS__')
     preflight_remote_arch=$(tagged_value "$output" '__CODEX_DEVPOD_PREFLIGHT_ARCH__')
@@ -132,9 +149,12 @@ SH
     preflight_rejected_hash=$(tagged_value "$output" '__CODEX_DEVPOD_PREFLIGHT_REJECTED_HASH__')
     for label in cached legacy portable; do
       case "$label" in cached) field=CACHED ;; legacy) field=LEGACY ;; portable) field=PORTABLE ;; esac
-      variable=preflight_${label}_codex; printf -v "$variable" '%s' "$(tagged_value "$output" "__CODEX_DEVPOD_PREFLIGHT_${field}__")"
-      variable=preflight_${label}_hash; printf -v "$variable" '%s' "$(tagged_value "$output" "__CODEX_DEVPOD_PREFLIGHT_${field}_HASH__")"
-      variable=preflight_${label}_version; printf -v "$variable" '%s' "$(tagged_value "$output" "__CODEX_DEVPOD_PREFLIGHT_${field}_VERSION__")"
+      variable=preflight_${label}_codex
+      printf -v "$variable" '%s' "$(tagged_value "$output" "__CODEX_DEVPOD_PREFLIGHT_${field}__")"
+      variable=preflight_${label}_hash
+      printf -v "$variable" '%s' "$(tagged_value "$output" "__CODEX_DEVPOD_PREFLIGHT_${field}_HASH__")"
+      variable=preflight_${label}_version
+      printf -v "$variable" '%s' "$(tagged_value "$output" "__CODEX_DEVPOD_PREFLIGHT_${field}_VERSION__")"
     done
   }
   refresh_preflight
@@ -170,44 +190,91 @@ if mode == 'missing': release['assets'] = []
 PY
   }
   make_archive
-  sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" 2> "$fixture/cold.log" || fail 'portable fallback failed'
-  assert_contains "$fixture/cold.log" 'libonig.so.5'
-  [[ $SYNCED_REMOTE_VERSION == 'codex-cli 10.0.0' ]] || fail 'latest portable version not selected'
-  [[ $(wc -l < "$fixture/remote.log") -eq 2 ]] || fail 'expected one failed host upload and one portable upload'
-  [[ -f $remote_cache/codex-devpod/bin/$host_version_slug/$target/host-rejected.sha256 ]] || fail 'incompatible host hash was not remembered'
-  published=$SYNCED_REMOTE_CODEX
+  select_remote_codex 2>"$fixture/cold.log"
+  [[ $remote_version == 'codex-cli 10.0.0' ]] || fail 'latest portable version not selected'
+  [[ $(wc -l <"$fixture/remote.log") -eq 1 ]] || fail 'setup uploaded more than the chosen portable binary'
+  published=$remote_codex
   [[ $(file_sha256 "$published") == "$(file_sha256 "$fixture/portable")" ]] || fail 'wrong binary published'
   refresh_preflight
-  : > "$FIXTURE_CURL_LOG"
-  : > "$fixture/remote.log"
-  sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" 2> "$fixture/warm.log" || fail 'warm cache failed'
-  [[ ! -s $FIXTURE_CURL_LOG && ! -s $fixture/remote.log ]] || fail 'warm startup downloaded or uploaded again'
-
-  # Force setup with the existing verified host download, including offline use.
-  sync_mode=always
-  export FIXTURE_OFFLINE=1
-  sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" 2> "$fixture/offline-warm.log" || fail 'verified offline reuse failed'
-  unset FIXTURE_OFFLINE
-  assert_contains "$fixture/offline-warm.log" 'skipping known-incompatible host'
-  assert_contains "$fixture/offline-warm.log" 'previously verified portable download'
+  : >"$FIXTURE_CURL_LOG"
+  : >"$fixture/remote.log"
+  select_remote_codex 2>"$fixture/warm.log"
+  assert_contains "$FIXTURE_CURL_LOG" '/releases/latest'
   assert_not_contains "$FIXTURE_CURL_LOG" '/releases/download/'
-  [[ $(wc -l < "$fixture/remote.log") -eq 1 ]] || fail 'known-incompatible host was uploaded again'
+  [[ ! -s $fixture/remote.log ]] || fail 'current binary was uploaded again'
 
-  # Legacy caches from the old wrapper must also suppress the bad host upload.
-  legacy=$remote_cache/codex-devpod/bin/$host_version_slug/codex
-  cp "$fixture/host-bad" "$legacy"
+  # Cold host reuse is gated on metadata checks, before any executable upload.
+  host_sync_binary=$fixture/host-good
+  if [[ $(uname -s) == Linux ]] && command -v readelf >/dev/null 2>&1; then
+    host_binary_compatible "$preflight_remote_os" "$preflight_remote_arch" || fail 'matching host libraries rejected'
+    export FIXTURE_LIBRARY_MISMATCH=1
+    if host_binary_compatible "$preflight_remote_os" "$preflight_remote_arch"; then fail 'mismatched library accepted'; fi
+    unset FIXTURE_LIBRARY_MISMATCH
+    cc -O0 -Wl,--dynamic-linker=/missing/ld-test.so "$fixture/codex.c" -o "$fixture/missing-loader"
+    host_sync_binary=$fixture/missing-loader
+    if host_binary_compatible "$preflight_remote_os" "$preflight_remote_arch"; then fail 'missing loader accepted'; fi
+    check_missing_loader_fallback() {
+      local host_version='codex-cli 10.0.0'
+      local preflight_portable_version='' preflight_portable_hash=''
+      local preflight_cached_version='' preflight_cached_hash=''
+      local preflight_legacy_version='' preflight_legacy_hash=''
+      : >"$fixture/remote.log"
+      : >"$FIXTURE_PROBE_LOG"
+      sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" || fail 'missing-loader fallback failed'
+      [[ $(wc -l <"$fixture/remote.log") -eq 1 ]] || fail 'incompatible host was uploaded before fallback'
+      assert_not_contains "$FIXTURE_PROBE_LOG" "$fixture/missing-loader"
+    }
+    check_missing_loader_fallback
+    host_sync_binary=$fixture/host-good
+    if host_binary_compatible Linux unknown; then fail 'unknown architecture accepted'; fi
+    if host_binary_compatible Darwin "$preflight_remote_arch"; then fail 'different OS accepted'; fi
+    : >"$fixture/remote.log"
+    latest_version=$host_version
+    sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" || fail 'compatible host upload failed'
+    [[ $SYNCED_REMOTE_VERSION == "$host_version" ]] || fail 'host version changed'
+    [[ $(wc -l <"$fixture/remote.log") -eq 1 ]] || fail 'compatible host was not uploaded once'
+  else
+    if host_binary_compatible "$preflight_remote_os" "$preflight_remote_arch"; then fail 'uninspected platform accepted'; fi
+  fi
+  host_sync_binary=$fixture/host-bad
+  latest_version='codex-cli 10.0.0'
+
+  # Installed, current, legacy, and portable aliases share one hash and probe.
+  check_aliases() {
+    local host_version_slug=codex-cli_10.0.0
+    local PATH="$fixture/aliases:$PATH"
+    local output label
+    mkdir -p "$fixture/aliases"
+    ln -s "$published" "$fixture/aliases/codex"
+    ln -s "$target/codex" "$remote_cache/codex-devpod/bin/$host_version_slug/codex"
+    : >"$FIXTURE_PROBE_LOG"
+    : >"$FIXTURE_HASH_LOG"
+    output=$(remote_preflight "$fixture/workspace")
+    for label in CODEX CACHED LEGACY PORTABLE; do
+      [[ $(tagged_value "$output" "__CODEX_DEVPOD_PREFLIGHT_${label}_VERSION__") == 'codex-cli 10.0.0' ]] || fail "alias $label lost its version"
+    done
+    [[ $(wc -l <"$FIXTURE_PROBE_LOG") -eq 4 ]] || fail 'aliases repeated capability probes'
+    [[ $(wc -l <"$FIXTURE_HASH_LOG") -eq 1 ]] || fail 'aliases repeated hashing'
+  }
+  check_aliases
+
   refresh_preflight
-  preflight_rejected_hash=''
-  : > "$fixture/remote.log"
-  sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" 2> "$fixture/legacy.log" || fail 'legacy fallback failed'
-  [[ $(wc -l < "$fixture/remote.log") -eq 1 ]] || fail 'bad legacy binary was uploaded again'
+  : >"$fixture/remote.log"
+  for failure in FIXTURE_OFFLINE FIXTURE_TIMEOUT; do
+    export "$failure=1"
+    select_remote_codex 2>"$fixture/$failure.log"
+    [[ $remote_version == 'codex-cli 10.0.0' ]] || fail 'offline startup lost the existing binary'
+    [[ ! -s $fixture/remote.log ]] || fail 'offline startup uploaded a binary'
+    assert_contains "$fixture/$failure.log" 'keeping existing'
+    unset "$failure"
+  done
 
   # All failed validations/publications must preserve the working binary.
   original_hash=$(file_sha256 "$published")
   for failure in FIXTURE_TRANSFER_CORRUPT FIXTURE_VERSION_FAILURE FIXTURE_WRONG_VERSION FIXTURE_CAPABILITY_FAILURE FIXTURE_PUBLICATION_FAILURE; do
     export "$failure=1"
-    : > "$FIXTURE_PROBE_LOG"
-    if sync_codex_binary "$fixture/portable" 'codex-cli 10.0.0' "$target" portable 2> "$fixture/$failure.log"; then
+    : >"$FIXTURE_PROBE_LOG"
+    if sync_codex_binary "$fixture/portable" 'codex-cli 10.0.0' "$target" portable 2>"$fixture/$failure.log"; then
       fail "$failure was accepted"
     fi
     [[ $(file_sha256 "$published") == "$original_hash" ]] || fail "$failure destroyed working cache"
@@ -221,55 +288,52 @@ PY
   # Fresh caches: reject release metadata, archive corruption and unsafe entries.
   for failure in checksum digest url missing traversal symlink duplicate; do
     make_archive "$failure"
+    release_metadata=$(cat "$fixture/release.json")
     export XDG_CACHE_HOME=$fixture/failure-$failure
-    if acquire_portable_codex "$target" > /dev/null 2> "$fixture/archive-$failure.log"; then
+    if acquire_portable_codex "$target" >/dev/null 2>"$fixture/archive-$failure.log"; then
       fail "unsafe/unverified $failure archive accepted"
     fi
     [[ -z $(find "$XDG_CACHE_HOME" -name codex -type f -print) ]] || fail "$failure published a binary"
   done
   make_archive
+  release_metadata=''
   export XDG_CACHE_HOME=$fixture/failure-offline FIXTURE_OFFLINE=1
-  if acquire_portable_codex "$target" > /dev/null 2> "$fixture/offline.log"; then fail 'cold offline setup accepted'; fi
+  if acquire_portable_codex "$target" >/dev/null 2>"$fixture/offline.log"; then fail 'cold offline setup accepted'; fi
   unset FIXTURE_OFFLINE
   assert_contains "$fixture/offline.log" 'cannot resolve the latest official Codex release'
+  release_metadata=$(cat "$fixture/release.json")
   export FIXTURE_DOWNLOAD_MISSING=1
-  if acquire_portable_codex "$target" > /dev/null 2> "$fixture/missing-download.log"; then fail 'unavailable download accepted'; fi
+  if acquire_portable_codex "$target" >/dev/null 2>"$fixture/missing-download.log"; then fail 'unavailable download accepted'; fi
   unset FIXTURE_DOWNLOAD_MISSING
   assert_contains "$fixture/missing-download.log" 'download unavailable'
 
-  # Existing compatible native host and legacy cache remain usable without curl.
-  host_sync_binary=$fixture/host-good
-  cp "$fixture/host-good" "$legacy"
-  refresh_preflight
-  : > "$FIXTURE_CURL_LOG"
-  : > "$fixture/remote.log"
-  sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" || fail 'compatible legacy cache rejected'
-  [[ $SYNCED_REMOTE_CODEX == "$legacy" ]] || fail 'compatible legacy path changed'
-  [[ ! -s $FIXTURE_CURL_LOG && ! -s $fixture/remote.log ]] || fail 'compatible legacy cache caused setup'
-
-  # Pinning a release bypasses a differently versioned host and latest pointer.
+  # Exact pins install the selected release and then work without a lookup.
   codex_release=rust-v10.0.0
   desired_version='codex-cli 10.0.0'
+  host_sync_binary=$fixture/host-bad
   export XDG_CACHE_HOME=$fixture/host-cache
   refresh_preflight
-  sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" 2> "$fixture/pinned.log" || fail 'pinned release setup failed'
+  : >"$FIXTURE_CURL_LOG"
+  : >"$fixture/remote.log"
+  select_remote_codex 2>"$fixture/pinned.log"
   assert_contains "$FIXTURE_CURL_LOG" '/releases/tags/rust-v10.0.0'
   assert_not_contains "$FIXTURE_CURL_LOG" '/releases/latest'
-  [[ $(wc -l < "$fixture/remote.log") -eq 1 ]] || fail 'different host version uploaded for a pinned request'
-  [[ $SYNCED_REMOTE_VERSION == "$desired_version" ]] || fail 'pinned version substituted'
+  [[ $(wc -l <"$fixture/remote.log") -eq 1 ]] || fail 'pinned setup did not upload once'
+  [[ $remote_version == "$desired_version" ]] || fail 'pinned version substituted'
   refresh_preflight
-  : > "$FIXTURE_CURL_LOG"
-  : > "$fixture/remote.log"
-  sync_host_codex "$preflight_remote_os" "$preflight_remote_arch" || fail 'pinned warm cache failed'
+  : >"$FIXTURE_CURL_LOG"
+  : >"$fixture/remote.log"
+  select_remote_codex
   [[ ! -s $FIXTURE_CURL_LOG && ! -s $fixture/remote.log ]] || fail 'pinned warm cache acquired again'
   codex_release=rust-v8.8.8
-  if acquire_portable_codex "$target" > /dev/null 2> "$fixture/wrong-tag.log"; then fail 'wrong release tag accepted'; fi
+  release_metadata=$(cat "$fixture/release.json")
+  if acquire_portable_codex "$target" >/dev/null 2>"$fixture/wrong-tag.log"; then fail 'wrong release tag accepted'; fi
   assert_contains "$fixture/wrong-tag.log" 'release tag mismatch'
   codex_release=latest
-  : > "$FIXTURE_CURL_LOG"
+  : >"$FIXTURE_CURL_LOG"
   export XDG_CACHE_HOME=$fixture/host-cache
-  printf 'corrupt archive' > "$XDG_CACHE_HOME/codex-devpod/downloads/codex-cli_10.0.0/$target/archive.tar.gz"
-  if acquire_portable_codex "$target" > /dev/null 2> "$fixture/corrupt-cache.log"; then fail 'corrupt cached download accepted'; fi
+  printf 'corrupt archive' >"$XDG_CACHE_HOME/codex-devpod/downloads/codex-cli_10.0.0/$target/archive.tar.gz"
+  if acquire_portable_codex "$target" >/dev/null 2>"$fixture/corrupt-cache.log"; then fail 'corrupt cached download accepted'; fi
   assert_contains "$fixture/corrupt-cache.log" 'SHA-256 mismatch'
   printf '%s\n' 'Binary setup regressions passed (native fixtures, local POSIX shell; no real DevPod).'
 )

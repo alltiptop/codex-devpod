@@ -8,6 +8,32 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    name: ShellCheck and shfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare pinned tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --proto '=https' --proto-redir '=https' \
+            https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz \
+            -o shellcheck.tar.xz
+          curl -fsSL --proto '=https' --proto-redir '=https' \
+            https://github.com/mvdan/sh/releases/download/v3.12.0/shfmt_v3.12.0_linux_amd64 \
+            -o shfmt
+          echo '8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  shellcheck.tar.xz' | sha256sum -c -
+          echo 'd9fbb2a9c33d13f47e7618cf362a914d029d02a6df124064fff04fd688a745ea  shfmt' | sha256sum -c -
+          tar -xJf shellcheck.tar.xz shellcheck-v0.11.0/shellcheck
+          mkdir -p lint-tools
+          mv shellcheck-v0.11.0/shellcheck shfmt lint-tools/
+          chmod +x lint-tools/shfmt
+          echo "$PWD/lint-tools" >> "$GITHUB_PATH"
+      - name: Lint
+        run: /bin/bash tests/lint.sh
+
   test:
     name: Test (${{ matrix.os }})
     strategy:

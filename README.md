@@ -5,6 +5,7 @@
 - [Install](#install)
 - [Use](#use)
 - [Security notes](#security-notes)
+- [Development](#development)
 - [License](#license)
 
 Run Codex against any DevPod workspace while keeping OpenAI authentication on
@@ -48,15 +49,15 @@ Required on the host:
   workspace already configured.
 - An authenticated `codex` CLI with `--remote`, `app-server`, and `exec-server`
   support. The wrapper checks these capabilities before connecting.
-- Standard Unix utilities: `awk`, `sed`, `tail`, `tr`, `ln`, `mkdir`, `mktemp`, `uname`, and
+- Standard Unix utilities: `awk`, `cat`, `sed`, `tail`, `tr`, `ln`, `mkdir`, `mktemp`, `uname`, and
   basic file/process commands normally supplied by macOS, GNU coreutils, or
   BusyBox.
 
 The [devcontainer](https://containers.dev/) must provide a POSIX-compatible
 shell and common base utilities such as `grep`, `sed`, `tail`, `tr`, `uname`,
 `id`, `mkdir`, `mktemp`, `chmod`, `mv`, `ln`, and `cat`. Codex need not be
-preinstalled: the wrapper probes the host binary in the container and can
-download an official portable build on the host when that binary cannot run.
+preinstalled: the wrapper can reuse a host binary after a compatibility
+precheck, or download an official portable release for the container.
 
 > Real DevPod execution on macOS has not been tested yet. The wrapper targets
 > the bundled Bash 3.2 and is covered by the `macos-latest` CI job.
@@ -65,7 +66,8 @@ Conditional and optional dependencies:
 
 | Dependency | When it is used | Fallback or way to avoid it |
 | --- | --- | --- |
-| `curl` | One-line installation/update and automatic portable Codex downloads | Use an existing compatible binary or verified download cache |
+| `curl` | One-line installation, release checks, and portable Codex downloads | Use an existing compatible binary or verified download cache |
+| `readelf` (Linux host) | Inspecting host ELF architecture and dynamic dependencies before upload | Download the official container-compatible build |
 | `python3` | Validating release metadata, SHA-256 and safely extracting portable downloads on the host | Use an existing compatible binary with `--sync=never` |
 | OpenSSH client with `ssh -G` | Automatic `workdir` detection for an explicitly named DevPod workspace | Run without `WORKSPACE` from a project containing `.devcontainer`, or pass `--workdir` |
 | `python3` or `python` | Selecting free local ports | Bash chooses and probes random high ports |
@@ -178,27 +180,54 @@ start configured DevPod services. If the alias is unavailable (for example,
 when passing a folder instead of a workspace name), specify `--workdir`
 explicitly.
 
-The wrapper uses compatible container binaries and caches when possible. If
-the host executable cannot run in the container, it downloads the **latest
-official stable Codex release** for the container target (Linux musl or macOS,
-x86_64 or ARM64). A version difference from the host is reported. GitHub release
-asset SHA-256 digests verify archives before extraction; transferred binaries
-must pass checksum, version and transport capability checks before publication.
-Failed host probes are remembered so the same broken build is not uploaded again.
+The wrapper first looks for a working Codex in the container or its caches.
+With the default `--version=latest`, it checks GitHub's release JSON on each
+startup. The request has a **five-second total timeout**. Checking for updates
+only fetches metadata; it does not download a Codex archive.
 
-Downloads are cached by resolved version and target under
+If the container version is older, `--sync=auto` asks:
+
+```text
+codex-devpod: DevPod has codex-cli 0.153.3; latest is codex-cli 0.153.4. Update? [y/N]
+```
+
+Enter `y` to update, or press Enter to keep the existing version. Without a
+controlling terminal, the existing version is kept and stdin is left for
+Codex. A timeout, failed lookup, or failed optional update also keeps a working
+container binary. Newer container versions are not automatically downgraded.
+`--sync=always` updates without prompting; `--sync=never` skips release checks
+and acquisition. `--remote-codex PATH` selects that executable explicitly and
+also disables automatic checks and acquisition.
+
+When installation is needed, a host binary with the selected release version
+can be reused **only after a compatibility precheck**. For Linux, the wrapper
+inspects its ELF architecture and loader. Dynamic binaries require matching
+loader and dependency SHA-256 hashes at the same paths in DevPod; only this
+small manifest is sent before the executable. Static ELF binaries need no
+shared-library comparison. Custom loader paths, search-path overrides, missing
+inspection tools, and unsupported formats use the portable release instead.
+This conservative check can reject a binary that would work; it cannot prove
+runtime compatibility. macOS host builds currently use the portable path.
+
+Otherwise, the host downloads the official release for the container target
+(Linux musl or macOS, x86_64 or ARM64). GitHub release asset SHA-256 digests
+verify archives before extraction. Every transferred binary must pass checksum,
+version, and transport capability probes before atomic publication. Failed
+runtime probes are remembered to avoid repeating the same rejected upload.
+A version difference between host and selected container Codex is reported.
+
+Downloads are cached by version and target under
 `${XDG_CACHE_HOME:-$HOME/.cache}/codex-devpod/downloads`; container binaries use
-the corresponding `codex-devpod/bin` cache. Normal startup reuses a working
-portable cache without network access. `--sync=always` retries synchronization
-and refreshes the latest release when portable fallback is needed; if the
-release lookup is offline, an available verified download can be reused with a
-warning. `--sync=never` and `--remote-codex PATH` disable acquisition. Only
-executables are transferred; authentication remains on the host.
+the corresponding `codex-devpod/bin` cache. If no working container binary
+exists and the lookup is unavailable, setup can still try a compatible host
+binary or a previously verified portable download. Credentials remain on the
+host throughout.
 
 Use `--version=rust-v0.153.4` (or `--version=0.153.4`) to require a specific
-release instead of the default `latest` portable fallback. Pins never fall back
-to a different version; an explicit remote path or `--sync=never` must already
-provide that version. Latest and pinned selections have separate cache pointers.
+release. A matching installed/cached version works without a release lookup;
+otherwise setup acquires that exact version. Pins never fall back to a different
+version. An explicit remote path or `--sync=never` must already provide the pin.
+Latest and pinned selections have separate portable cache pointers.
 Bare `--version` or `-V` prints the wrapper version.
 
 Configuration precedence is CLI option, then environment variable, then
@@ -209,7 +238,7 @@ automatic detection/default:
 | `CODEX_DEVPOD_CONTEXT`          | DevPod context                                        | Current DevPod context          |
 | `CODEX_DEVPOD_WORKDIR`          | Absolute container working directory                  | Auto-detected                   |
 | `CODEX_DEVPOD_REMOTE_CODEX`     | Container Codex command or path; disables sync        | Auto-detected                   |
-| `CODEX_DEVPOD_SYNC`             | Remote Codex sync mode: `auto`, `always`, or `never`  | `auto`                          |
+| `CODEX_DEVPOD_SYNC`             | Update policy: `auto` (ask), `always`, or `never`  | `auto`                          |
 | `CODEX_DEVPOD_VERSION`          | Portable release: `latest`, release tag, or version | `latest`                        |
 | `CODEX_DEVPOD_CODEX`            | Host Codex command or path                            | `codex`                         |
 | `CODEX_DEVPOD_HOST_BINARY`      | Standalone host binary used for sync                  | Resolved host Codex executable  |
@@ -242,6 +271,41 @@ Run `codex-devpod --help` for the CLI options. Uninstall with
 
 This is an independent community project and is not affiliated with OpenAI or
 DevPod.
+
+## Development
+
+The installed wrapper remains one Bash file. Sourcing `bin/codex-devpod`
+defines functions; startup, shell options, and traps are confined to `main`.
+Keep the wrapper and tests compatible with Bash 3.2, and the installer and
+generated remote scripts compatible with POSIX `sh`.
+
+Run the local fixture suite with Python 3 and a C compiler available:
+
+```sh
+/bin/bash tests/test.sh
+```
+
+The suite uses mocked DevPod/downloads and local loopback listeners. It does
+not require a real DevPod workspace or download Codex releases. CI runs it on
+Linux and macOS.
+
+Use [ShellCheck 0.11.0](https://github.com/koalaman/shellcheck/releases/tag/v0.11.0)
+and [shfmt 3.12.0](https://github.com/mvdan/sh/releases/tag/v3.12.0), matching CI:
+
+```sh
+/bin/bash tests/lint.sh
+shfmt -w bin/codex-devpod install.sh tests/*.sh
+```
+
+Formatting follows `.editorconfig`. The lint script also checks generated
+remote programs as POSIX shell. Tool downloads in CI are pinned by version and
+SHA-256; these are development tools, not wrapper runtime dependencies.
+
+bash-language-server can use these executables for editor diagnostics and
+formatting. Associate the extensionless `bin/codex-devpod` with Bash and include
+it in the language server background glob when configuring workspace analysis.
+Shellharden is optional: use `shellharden --suggest FILE` to review quoting
+suggestions, and check them against Bash 3.2/POSIX behavior before applying.
 
 ## License
 

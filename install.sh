@@ -3,11 +3,11 @@
 set -eu
 
 program_name=codex-devpod
-program_version=0.1.2
+program_version=0.1.3
 repository=alltiptop/codex-devpod
 release_tag="v$program_version"
 remote_source_url="https://raw.githubusercontent.com/$repository/$release_tag/bin/$program_name"
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 local_source_file="$script_dir/bin/$program_name"
 source_file=
 source_mode=remote
@@ -54,7 +54,7 @@ EOF
 confirm_install() {
   answer=
 
-  if ( : </dev/tty ) 2>/dev/null; then
+  if (: </dev/tty) 2>/dev/null; then
     printf '%s' 'Continue? [y/N] ' >/dev/tty
     IFS= read -r answer </dev/tty || answer=
   elif [ "$source_mode" = remote ]; then
@@ -85,7 +85,7 @@ download_remote_source() {
     die "failed to download $program_name $program_version"
   [ -s "$temporary_source" ] || die "downloaded $program_name is empty"
 
-  downloaded_version=$(sed -n 's/^readonly PROGRAM_VERSION="\([^"]*\)"$/\1/p' "$temporary_source")
+  downloaded_version=$(sed -n 's/^[[:space:]]*readonly PROGRAM_VERSION="\([^"]*\)"$/\1/p' "$temporary_source")
   [ "$downloaded_version" = "$program_version" ] ||
     die "downloaded $program_name version does not match $program_version"
   bash -n "$temporary_source" || die "downloaded $program_name is not valid Bash"

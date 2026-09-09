@@ -1,20 +1,5 @@
 #!/usr/bin/env bash
 
-set -Eeuo pipefail
-umask 077
-
-readonly PROGRAM_NAME="codex-devpod"
-readonly PROGRAM_VERSION="0.1.2"
-readonly ANSI_RESET=$'\033[0m'
-readonly ANSI_BLUE=$'\033[34m'
-readonly ANSI_ORANGE=$'\033[38;5;208m'
-readonly ANSI_RED=$'\033[31m'
-
-color_enabled=0
-if [[ -t 2 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then
-  color_enabled=1
-fi
-
 print_message() {
   local level=$1
   local level_color
@@ -76,7 +61,7 @@ Options:
                          by default (env: CODEX_DEVPOD_WORKDIR)
   --remote-codex PATH    Codex executable inside the container
                          (env: CODEX_DEVPOD_REMOTE_CODEX)
-  --sync MODE            Remote Codex sync mode: auto, always, or never
+  --sync MODE            Update policy: auto (ask), always, or never
                          (env: CODEX_DEVPOD_SYNC; default: auto)
   --version=RELEASE      Portable release: latest (default), rust-v0.153.4,
                          or 0.153.4 (env: CODEX_DEVPOD_VERSION)
@@ -134,6 +119,7 @@ validate_port() {
   local label=$1
   local value=$2
   [[ $value =~ ^[0-9]+$ ]] || die "$label must be an integer"
+  ((${#value} <= 5)) || die "$label must be between 1024 and 65535"
   value=$((10#$value))
   ((value >= 1024 && value <= 65535)) || die "$label must be between 1024 and 65535"
 }
@@ -185,8 +171,97 @@ normalize_arch() {
   esac
 }
 
-tcp_probe=""
-local_port_picker=""
+# Only send metadata until the host build is a plausible container candidate.
+# Matching library bytes is deliberately stricter than matching SONAMEs/versions.
+host_binary_manifest() {
+  local binary=$1 remote_os=$2 remote_arch=$3 headers segments dynamic interpreter listing libraries library checksum
+  [[ $(uname -s) == "$remote_os" && $remote_os == Linux ]] || return 1
+  [[ -z ${LD_LIBRARY_PATH:-}${LD_PRELOAD:-}${LD_AUDIT:-} && ! -s /etc/ld.so.preload ]] || return 1
+  command -v readelf >/dev/null 2>&1 || return 1
+  [[ $(native_binary_magic "$binary") == 7f454c46 ]] || return 1
+  headers=$(LC_ALL=C readelf -hW "$binary" 2>/dev/null) || return 1
+  [[ $headers == *ELF64* && $headers == *"little endian"* ]] || return 1
+  case "$(normalize_arch "$remote_arch")" in
+    x86_64) [[ $headers == *"Advanced Micro Devices X86-64"* ]] || return 1 ;;
+    arm64) [[ $headers == *AArch64* ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  segments=$(LC_ALL=C readelf -lW "$binary" 2>/dev/null) || return 1
+  dynamic=$(LC_ALL=C readelf -dW "$binary" 2>/dev/null) || return 1
+  # Custom search paths and loader hooks need a fuller resolver; use portable.
+  [[ $dynamic != *RPATH* && $dynamic != *RUNPATH* && $dynamic != *AUDIT* &&
+    $dynamic != *FILTER* && $dynamic != *AUXILIARY* && $dynamic != *NODEFLIB* ]] || return 1
+  interpreter=$(printf '%s\n' "$segments" | sed -n 's/.*Requesting program interpreter: \([^]]*\)].*/\1/p')
+  if [[ -z $interpreter ]]; then
+    [[ $segments != *INTERP* && $dynamic != *NEEDED* ]] || return 1
+    printf '%s\n' static
+    return 0
+  fi
+  # Invoke only a recognized system loader in list mode, never the executable.
+  case "$interpreter" in
+    /lib64/ld-linux-x86-64.so.2 | /lib/ld-linux-aarch64.so.1 | /lib/ld-musl-x86_64.so.1 | /lib/ld-musl-aarch64.so.1) ;;
+    *) return 1 ;;
+  esac
+  [[ -x $interpreter ]] || return 1
+  listing=$(LC_ALL=C "$interpreter" --list "$binary" 2>/dev/null) || return 1
+  libraries=$(printf '%s\n' "$listing" | LC_ALL=C awk '
+    /linux-vdso/ { next }
+    /^[[:space:]]*$/ { next }
+    {
+      sub(/^[[:space:]]*/, "")
+      sub(/^.* => /, "")
+      sub(/[[:space:]]+\(0x[0-9a-fA-F]+\)$/, "")
+      if ($0 !~ /^\// || $0 ~ /[\t\r]/) exit 1
+      print
+    }') || return 1
+  [[ -n $libraries ]] || return 1
+  libraries="$interpreter"$'\n'"$libraries"
+  printf '%s\n' dynamic
+  while IFS= read -r library; do
+    [[ -f $library ]] || return 1
+    checksum=$(sha256_file "$library") || return 1
+    [[ $checksum =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s\t%s\n' "$checksum" "$library"
+  done <<<"$libraries"
+}
+
+host_compatibility_script() {
+  remote_assignment manifest "$1"
+  remote_binary_helpers
+  cat <<'SH'
+set -eu
+[ -z "${LD_LIBRARY_PATH:-}${LD_PRELOAD:-}${LD_AUDIT:-}" ] && [ ! -s /etc/ld.so.preload ] || exit 1
+kind=${manifest%%'
+'*}
+if [ "$kind" = dynamic ]; then
+  entries=${manifest#*'
+'}
+  # A pipeline keeps the manifest off stdin, which is reserved for uploads.
+  printf '%s\n' "$entries" | while IFS="$(printf '\t')" read -r checksum library; do
+    [ -f "$library" ] && [ "$(sha256 "$library")" = "$checksum" ] || exit 1
+  done
+elif [ "$kind" != static ]; then
+  exit 1
+fi
+printf '%s\n' '__CODEX_DEVPOD_HOST_COMPATIBLE__yes'
+SH
+}
+
+host_binary_compatible() {
+  local manifest command output
+  if ! manifest=$(host_binary_manifest "$host_sync_binary" "$1" "$2"); then
+    debug "cannot establish host binary compatibility from ELF metadata; using portable release"
+    return 1
+  fi
+  command=$(host_compatibility_script "$manifest") || return 1
+  if output=$(remote_ssh --start-services=false --command "$command" </dev/null) &&
+    [[ $(tagged_value "$output" '__CODEX_DEVPOD_HOST_COMPATIBLE__') == yes ]]; then
+    debug "host binary passed the metadata compatibility check"
+    return 0
+  fi
+  debug "container loader or libraries differ from the host; using portable release"
+  return 1
+}
 
 tcp_is_open() {
   local port=$1
@@ -264,10 +339,6 @@ show_log() {
   fi
 }
 
-local_project_root=""
-local_devcontainer_config=""
-devcontainer_discovery_error=""
-
 find_local_devcontainer() {
   local directory
   local parent
@@ -319,139 +390,131 @@ find_local_devcontainer() {
   done
 }
 
+# Read a root string property without adding a host runtime dependency.
+# Status 2 means malformed/unsupported input; 3 means the property is absent.
 jsonc_string_property() {
-  local file=$1
-  local property=$2
-
+  local file=$1 property=$2
   LC_ALL=C awk -v wanted="$property" '
-function parse_string(start,    i, c, escaped, value) {
-  parsed_end = 0
-  parsed_error = 0
-  escaped = 0
+function skip_space(    c, end) {
+  while (position <= length(source)) {
+    c = substr(source, position, 2)
+    if (substr(c, 1, 1) ~ /[ \t\r\n]/) {
+      position++
+    } else if (c == "//") {
+      while (position <= length(source) && substr(source, position, 1) != "\n") position++
+    } else if (c == "/*") {
+      end = index(substr(source, position + 2), "*/")
+      if (!end) exit 2
+      position += end + 3
+    } else break
+  }
+}
+function hex4(    digits, i, value, digit) {
+  digits = substr(source, position, 4)
+  if (length(digits) != 4 || digits ~ /[^0-9a-fA-F]/) exit 2
+  position += 4
+  value = 0
+  for (i = 1; i <= 4; i++) {
+    digit = index("0123456789abcdef", tolower(substr(digits, i, 1))) - 1
+    value = value * 16 + digit
+  }
+  return value
+}
+function utf8(code) {
+  if (code < 128) return sprintf("%c", code)
+  if (code < 2048) return sprintf("%c%c", 192 + int(code / 64), 128 + code % 64)
+  if (code < 65536) return sprintf("%c%c%c", 224 + int(code / 4096), 128 + int(code / 64) % 64, 128 + code % 64)
+  return sprintf("%c%c%c%c", 240 + int(code / 262144), 128 + int(code / 4096) % 64, 128 + int(code / 64) % 64, 128 + code % 64)
+}
+function parse_string(    c, value, code, low) {
+  if (substr(source, position++, 1) != "\"") exit 2
+  string_nul = 0
   value = ""
-  for (i = start + 1; i <= length(cleaned); i++) {
-    c = substr(cleaned, i, 1)
-    if (escaped) {
-      if (c == "\"" || c == "\\" || c == "/") {
-        value = value c
-      } else if (c == "b") {
-        value = value sprintf("%c", 8)
-      } else if (c == "f") {
-        value = value sprintf("%c", 12)
-      } else if (c == "n") {
-        value = value "\n"
-      } else if (c == "r") {
-        value = value "\r"
-      } else if (c == "t") {
-        value = value "\t"
-      } else {
-        parsed_error = 1
-        return ""
-      }
-      escaped = 0
-    } else if (c == "\\") {
-      escaped = 1
-    } else if (c == "\"") {
-      parsed_end = i
-      return value
-    } else {
-      value = value c
+  while (position <= length(source)) {
+    c = substr(source, position++, 1)
+    if (c == "\"") return value
+    if (c ~ /[[:cntrl:]]/) exit 2
+    if (c == "\\") {
+      c = substr(source, position++, 1)
+      if (c == "u") {
+        code = hex4()
+        if (code >= 55296 && code <= 56319) {
+          if (substr(source, position, 2) != "\\u") exit 2
+          position += 2
+          low = hex4()
+          if (low < 56320 || low > 57343) exit 2
+          code = 65536 + (code - 55296) * 1024 + low - 56320
+        } else if (code >= 56320 && code <= 57343) exit 2
+        if (code == 0) string_nul = 1
+        c = utf8(code)
+      } else if (c == "b") c = sprintf("%c", 8)
+      else if (c == "f") c = sprintf("%c", 12)
+      else if (c == "n") c = "\n"
+      else if (c == "r") c = "\r"
+      else if (c == "t") c = "\t"
+      else if (c != "\"" && c != "\\" && c != "/") exit 2
     }
+    value = value c
   }
-  parsed_error = 1
-  return ""
+  exit 2
 }
-{
-  source = source $0 "\n"
+function parse_value(depth,    c, close_char, key, token) {
+  if (depth > 256) exit 2
+  skip_space()
+  c = substr(source, position, 1)
+  if (c == "{" || c == "[") {
+    close_char = c == "{" ? "}" : "]"
+    position++
+    skip_space()
+    while (substr(source, position, 1) != close_char) {
+      if (c == "{") {
+        key = parse_string()
+        skip_space()
+        if (substr(source, position++, 1) != ":") exit 2
+        skip_space()
+      }
+      if (c == "{" && depth == 0 && key == wanted) {
+        selected = parse_string()
+        # Shell variables cannot represent NUL bytes.
+        if (string_nul) exit 2
+        found = 1
+      } else parse_value(depth + 1)
+      skip_space()
+      if (substr(source, position, 1) == close_char) break
+      if (substr(source, position++, 1) != ",") exit 2
+      skip_space()
+    }
+    position++
+  } else if (c == "\"") {
+    parse_string()
+  } else {
+    token = substr(source, position)
+    if (!match(token, /^(true|false|null|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?)/)) exit 2
+    position += RLENGTH
+  }
 }
+{ source = source $0 "\n" }
 END {
-  cleaned = ""
-  in_string = 0
-  escaped = 0
-  line_comment = 0
-  block_comment = 0
-  for (i = 1; i <= length(source); i++) {
-    c = substr(source, i, 1)
-    following = substr(source, i + 1, 1)
-    if (line_comment) {
-      if (c == "\n") {
-        line_comment = 0
-        cleaned = cleaned c
-      }
-    } else if (block_comment) {
-      if (c == "*" && following == "/") {
-        block_comment = 0
-        i++
-      } else if (c == "\n") {
-        cleaned = cleaned c
-      }
-    } else if (in_string) {
-      cleaned = cleaned c
-      if (escaped) {
-        escaped = 0
-      } else if (c == "\\") {
-        escaped = 1
-      } else if (c == "\"") {
-        in_string = 0
-      }
-    } else if (c == "\"") {
-      in_string = 1
-      cleaned = cleaned c
-    } else if (c == "/" && following == "/") {
-      line_comment = 1
-      i++
-    } else if (c == "/" && following == "*") {
-      block_comment = 1
-      i++
-    } else {
-      cleaned = cleaned c
-    }
-  }
-  if (in_string || block_comment) {
-    exit 2
-  }
-
-  for (i = 1; i <= length(cleaned); i++) {
-    if (substr(cleaned, i, 1) != "\"") {
-      continue
-    }
-    key = parse_string(i)
-    if (parsed_error) {
-      exit 2
-    }
-    key_end = parsed_end
-    cursor = key_end + 1
-    while (substr(cleaned, cursor, 1) ~ /[[:space:]]/) {
-      cursor++
-    }
-    if (key == wanted && substr(cleaned, cursor, 1) == ":") {
-      cursor++
-      while (substr(cleaned, cursor, 1) ~ /[[:space:]]/) {
-        cursor++
-      }
-      if (substr(cleaned, cursor, 1) != "\"") {
-        exit 2
-      }
-      value = parse_string(cursor)
-      if (parsed_error) {
-        exit 2
-      }
-      print value
-      exit 0
-    }
-    i = key_end
-  }
-  exit 3
+  position = 1
+  skip_space()
+  if (substr(source, position, 1) != "{") exit 2
+  parse_value(0)
+  skip_space()
+  if (position <= length(source)) exit 2
+  if (!found) exit 3
+  print selected
 }' "$file"
 }
 
 devcontainer_workdir_candidate() {
   local config=$1
-  local project_root=$2
-  local project_basename=${project_root##*/}
+  local root_path=$2
+  local project_basename=${root_path##*/}
   local value
   local mount
   local status
+  # Devcontainer placeholders are expanded below, not by the host shell.
+  # shellcheck disable=SC2016
   local basename_token='${localWorkspaceFolderBasename}'
 
   if value=$(jsonc_string_property "$config" workspaceFolder); then
@@ -475,172 +538,10 @@ devcontainer_workdir_candidate() {
   fi
 
   value=${value//$basename_token/$project_basename}
+  # shellcheck disable=SC2016 # Reject unresolved devcontainer placeholders.
   [[ $value == /* && $value != *'${'* && $value != *$'\n'* && $value != *$'\r'* ]] || return 1
   printf '%s\n' "$value"
 }
-
-workspace=""
-workspace_was_inferred=0
-context=${CODEX_DEVPOD_CONTEXT:-}
-remote_workdir=${CODEX_DEVPOD_WORKDIR:-}
-requested_remote_codex=${CODEX_DEVPOD_REMOTE_CODEX:-}
-sync_mode=${CODEX_DEVPOD_SYNC:-auto}
-codex_release=${CODEX_DEVPOD_VERSION:-latest}
-ready_timeout=${CODEX_DEVPOD_TIMEOUT:-20}
-debug_enabled=0
-keep_logs=0
-codex_args=()
-codex_arg_count=0
-
-if is_true "${CODEX_DEVPOD_DEBUG:-}"; then
-  debug_enabled=1
-  keep_logs=1
-fi
-if is_true "${CODEX_DEVPOD_KEEP_LOGS:-}"; then
-  keep_logs=1
-fi
-
-while (($# > 0)); do
-  case "$1" in
-    --context)
-      require_value "$1" "${2:-}"
-      context=$2
-      shift 2
-      ;;
-    --context=*)
-      context=${1#*=}
-      require_value --context "$context"
-      shift
-      ;;
-    --workdir)
-      require_value "$1" "${2:-}"
-      remote_workdir=$2
-      shift 2
-      ;;
-    --workdir=*)
-      remote_workdir=${1#*=}
-      require_value --workdir "$remote_workdir"
-      shift
-      ;;
-    --remote-codex)
-      require_value "$1" "${2:-}"
-      requested_remote_codex=$2
-      shift 2
-      ;;
-    --remote-codex=*)
-      requested_remote_codex=${1#*=}
-      require_value --remote-codex "$requested_remote_codex"
-      shift
-      ;;
-    --sync)
-      require_value "$1" "${2:-}"
-      sync_mode=$2
-      shift 2
-      ;;
-    --sync=*)
-      sync_mode=${1#*=}
-      require_value --sync "$sync_mode"
-      shift
-      ;;
-    --debug)
-      debug_enabled=1
-      keep_logs=1
-      shift
-      ;;
-    -h | --help)
-      usage
-      exit 0
-      ;;
-    --version=*)
-      codex_release=${1#*=}
-      require_value --version "$codex_release"
-      shift
-      ;;
-    -V | --version)
-      printf '%s %s\n' "$PROGRAM_NAME" "$PROGRAM_VERSION"
-      exit 0
-      ;;
-    --)
-      shift
-      codex_args=("$@")
-      codex_arg_count=$#
-      break
-      ;;
-    -*)
-      die "unknown option: $1"
-      ;;
-    *)
-      workspace=$1
-      shift
-      if (($# > 0)) && [[ $1 == -- ]]; then
-        shift
-      fi
-      codex_args=("$@")
-      codex_arg_count=$#
-      break
-      ;;
-  esac
-done
-
-if [[ -z $workspace ]]; then
-  workspace_was_inferred=1
-  if find_local_devcontainer; then
-    workspace=$local_project_root
-  else
-    discovery_status=$?
-    if [[ $discovery_status == 2 ]]; then
-      warn "$devcontainer_discovery_error"
-    else
-      warn "no devcontainer configuration found from the current directory"
-    fi
-    warn "pass WORKSPACE explicitly"
-    exit 2
-  fi
-fi
-
-case "$sync_mode" in
-  auto | always | never) ;;
-  *) die "--sync must be auto, always, or never" ;;
-esac
-
-desired_version=''
-if [[ $codex_release != latest ]]; then
-  codex_release=${codex_release#rust-v}
-  [[ $codex_release =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha(\.[0-9]+){0,2}|beta(\.[0-9]+)?))?$ ]] || die "--version= must be latest or a Codex release tag such as rust-v0.153.4"
-  desired_version="codex-cli $codex_release"
-  codex_release=rust-v$codex_release
-fi
-
-[[ $ready_timeout =~ ^[0-9]+$ ]] || die "CODEX_DEVPOD_TIMEOUT must be an integer"
-((ready_timeout >= 1 && ready_timeout <= 300)) || die "CODEX_DEVPOD_TIMEOUT must be between 1 and 300"
-
-validate_single_line "workspace" "$workspace"
-validate_single_line "context" "$context"
-validate_single_line "remote workdir" "$remote_workdir"
-validate_single_line "remote Codex path" "$requested_remote_codex"
-
-devpod_executable=$(resolve_executable "${CODEX_DEVPOD_DEVPOD:-devpod}") || die "DevPod CLI was not found"
-host_codex=$(resolve_executable "${CODEX_DEVPOD_CODEX:-codex}") || die "host Codex CLI was not found"
-host_sync_binary=$(resolve_executable "${CODEX_DEVPOD_HOST_BINARY:-$host_codex}") || die "host Codex binary was not found"
-
-host_help=$("$host_codex" --help 2>&1) || die "failed to run host Codex"
-[[ $host_help == *"--remote"* ]] || die "host Codex does not support --remote"
-[[ $host_help == *"--remote-auth-token-env"* ]] || die "host Codex lacks authenticated remote TUI support"
-host_app_help=$("$host_codex" app-server --help 2>&1) || die "host Codex does not support app-server"
-[[ $host_app_help == *"--listen"* ]] || die "host Codex lacks app-server WebSocket support"
-[[ $host_app_help == *"--ws-auth"* && $host_app_help == *"--ws-token-file"* ]] || die "host Codex lacks authenticated app-server support"
-host_exec_help=$("$host_codex" exec-server --help 2>&1) || die "host Codex does not include exec-server"
-[[ $host_exec_help == *"--listen"* ]] || die "host Codex exec-server lacks WebSocket support"
-
-host_version=$("$host_codex" --version 2>&1 | sed '/^[[:space:]]*$/d' | tail -n 1 | tr -d '\r')
-[[ -n $host_version ]] || die "could not determine the host Codex version"
-host_version_slug=$(printf '%s' "$host_version" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')
-
-devpod_base=("$devpod_executable")
-if [[ -n $context ]]; then
-  devpod_base+=(--context "$context")
-fi
-devpod_base+=(--silent)
 
 devpod_run() (
   unset OPENAI_API_KEY
@@ -736,15 +637,15 @@ probe_codex() (
   fi
   version=$(printf '%s\n' "$output" | sed '/^[[:space:]]*$/d' | tail -n 1 | tr -d '\r')
   case "$version" in 'codex-cli '*) ;; *) echo 'invalid Codex version output' >&2; exit 1 ;; esac
-  help=$("$binary" --help 2>&1) &&
+  if ! { help=$("$binary" --help 2>&1) &&
     has_option "$help" --remote && has_option "$help" --remote-auth-token-env &&
     help=$("$binary" app-server --help 2>&1) &&
     has_option "$help" --listen && has_option "$help" --ws-auth && has_option "$help" --ws-token-file &&
     help=$("$binary" exec-server --help 2>&1) &&
-    has_option "$help" --listen || {
+    has_option "$help" --listen; }; then
       echo 'Codex lacks required remote transport capabilities' >&2
       exit 1
-    }
+  fi
   printf '%s\n' "$version"
 )
 portable_target() {
@@ -759,54 +660,103 @@ portable_target() {
 SH
 }
 
-remote_preflight() {
-  local workdir=$1
-  local inspect_cached=0
-  if [[ -z $requested_remote_codex && $sync_mode != never ]]; then
-    inspect_cached=1
+# Annotate serialized data so linting does not mistake literal dollars for code.
+remote_assignment() {
+  printf '# shellcheck disable=SC2016\n%s=%s\n' "$1" "$(shell_quote "$2")"
+}
+
+# Emit data as quoted assignments; keep the remote POSIX program literal.
+remote_preflight_script() {
+  local inspect_cached=no
+  if [[ -z $requested_remote_codex ]]; then
+    inspect_cached=yes
   fi
-  remote_ssh --start-services=false --workdir "$workdir" --command "set -eu
-$(remote_binary_helpers)
-inspect_codex() (
-  label=\$1
-  resolved=\$(command -v \"\$2\" 2>/dev/null || true)
-  [ -n \"\$resolved\" ] || exit 0
-  printf '__CODEX_DEVPOD_PREFLIGHT_%s__%s\\n' \"\$label\" \"\$resolved\"
-  if [ -f \"\$resolved\" ] && [ \"\$has_sha256\" = yes ]; then
-    printf '__CODEX_DEVPOD_PREFLIGHT_%s_HASH__%s\\n' \"\$label\" \"\$(sha256 \"\$resolved\")\"
-  fi
-  version=\$(probe_codex \"\$resolved\") || exit 0
-  printf '__CODEX_DEVPOD_PREFLIGHT_%s_VERSION__%s\\n' \"\$label\" \"\$version\"
+  remote_assignment requested_codex "${requested_remote_codex:-codex}"
+  remote_assignment host_slug "$host_version_slug"
+  remote_assignment release "$codex_release"
+  remote_assignment inspect_cached "$inspect_cached"
+  remote_binary_helpers
+  cat <<'SH'
+set -eu
+# Resolve aliases when readlink is available; retain normal probing otherwise.
+canonical_binary() (
+  path=$1
+  count=0
+  while [ -L "$path" ] && command -v readlink >/dev/null 2>&1; do
+    count=$((count + 1))
+    [ "$count" -le 40 ] || exit 1
+    link=$(readlink "$path") || exit 1
+    case "$link" in
+      /*) path=$link ;;
+      *) path=$(dirname "$path")/$link ;;
+    esac
+  done
+  directory=$(CDPATH='' cd -P -- "$(dirname "$path")" && pwd -P) || exit 1
+  printf '%s/%s\n' "$directory" "${path##*/}"
 )
-working_directory=\$(pwd -P)
-case \"\$working_directory\" in /*) ;; *) exit 1 ;; esac
-[ -d \"\$working_directory\" ] || exit 1
-remote_cache=\${XDG_CACHE_HOME:-\${HOME:-/tmp/codex-devpod-\$(id -u)}/.cache}
-remote_os=\$(uname -s)
-remote_arch=\$(uname -m)
-target=\$(portable_target \"\$remote_os\" \"\$remote_arch\")
-printf '__CODEX_DEVPOD_PREFLIGHT_WORKDIR__%s\\n' \"\$working_directory\"
-printf '__CODEX_DEVPOD_PREFLIGHT_CACHE__%s\\n' \"\$remote_cache\"
-printf '__CODEX_DEVPOD_PREFLIGHT_OS__%s\\n' \"\$remote_os\"
-printf '__CODEX_DEVPOD_PREFLIGHT_ARCH__%s\\n' \"\$remote_arch\"
-printf '__CODEX_DEVPOD_PREFLIGHT_TARGET__%s\\n' \"\$target\"
+working_directory=$(pwd -P)
+case "$working_directory" in /*) ;; *) exit 1 ;; esac
+[ -d "$working_directory" ] || exit 1
+remote_cache=${XDG_CACHE_HOME:-${HOME:-/tmp/codex-devpod-$(id -u)}/.cache}
+remote_os=$(uname -s)
+remote_arch=$(uname -m)
+target=$(portable_target "$remote_os" "$remote_arch")
+printf '__CODEX_DEVPOD_PREFLIGHT_WORKDIR__%s\n' "$working_directory"
+printf '__CODEX_DEVPOD_PREFLIGHT_CACHE__%s\n' "$remote_cache"
+printf '__CODEX_DEVPOD_PREFLIGHT_OS__%s\n' "$remote_os"
+printf '__CODEX_DEVPOD_PREFLIGHT_ARCH__%s\n' "$remote_arch"
+printf '__CODEX_DEVPOD_PREFLIGHT_TARGET__%s\n' "$target"
 has_sha256=no
 if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then has_sha256=yes; fi
-printf '__CODEX_DEVPOD_PREFLIGHT_SHA256__%s\\n' \"\$has_sha256\"
+printf '__CODEX_DEVPOD_PREFLIGHT_SHA256__%s\n' "$has_sha256"
 if command -v gzip >/dev/null 2>&1; then
-  printf '%s\\n' '__CODEX_DEVPOD_PREFLIGHT_GZIP__yes'
+  printf '%s\n' '__CODEX_DEVPOD_PREFLIGHT_GZIP__yes'
 fi
-inspect_codex CODEX $(shell_quote "${requested_remote_codex:-codex}")
-if [ $inspect_cached = 1 ]; then
-  version_dir=\$remote_cache/codex-devpod/bin/$(shell_quote "$host_version_slug")
-  release=$(shell_quote "$codex_release")
-  inspect_codex CACHED \"\$version_dir/\$target/codex\"
-  inspect_codex LEGACY \"\$version_dir/codex\"
-  inspect_codex PORTABLE \"\$remote_cache/codex-devpod/bin/portable-\$release-\$target\"
-  if [ -f \"\$version_dir/\$target/host-rejected.sha256\" ]; then
-    printf '__CODEX_DEVPOD_PREFLIGHT_REJECTED_HASH__%s\\n' \"\$(cat \"\$version_dir/\$target/host-rejected.sha256\")\"
+# Positional pairs retain the original paths even when aliases share a probe.
+set -- CODEX "$(command -v "$requested_codex" 2>/dev/null || true)"
+if [ "$inspect_cached" = yes ]; then
+  version_dir=$remote_cache/codex-devpod/bin/$host_slug
+  set -- "$@" \
+    CACHED "$(command -v "$version_dir/$target/codex" 2>/dev/null || true)" \
+    LEGACY "$(command -v "$version_dir/codex" 2>/dev/null || true)" \
+    PORTABLE "$(command -v "$remote_cache/codex-devpod/bin/portable-$release-$target" 2>/dev/null || true)"
+  if [ -f "$version_dir/$target/host-rejected.sha256" ]; then
+    printf '__CODEX_DEVPOD_PREFLIGHT_REJECTED_HASH__%s\n' "$(cat "$version_dir/$target/host-rejected.sha256")"
   fi
-fi"
+fi
+# At most four records. Rotate the remaining pairs to emit aliases together.
+while [ "$#" -gt 0 ]; do
+  label=$1 resolved=$2
+  shift 2
+  [ -n "$resolved" ] || continue
+  identity=$(canonical_binary "$resolved") || identity=$resolved
+  hash=''
+  if [ -f "$resolved" ] && [ "$has_sha256" = yes ]; then hash=$(sha256 "$resolved"); fi
+  version=$(probe_codex "$resolved") || version=''
+  printf '__CODEX_DEVPOD_PREFLIGHT_%s__%s\n' "$label" "$resolved"
+  printf '__CODEX_DEVPOD_PREFLIGHT_%s_HASH__%s\n' "$label" "$hash"
+  printf '__CODEX_DEVPOD_PREFLIGHT_%s_VERSION__%s\n' "$label" "$version"
+  remaining=$#
+  while [ "$remaining" -gt 0 ]; do
+    label=$1 candidate=$2
+    shift 2
+    remaining=$((remaining - 2))
+    [ -n "$candidate" ] || continue
+    candidate_identity=$(canonical_binary "$candidate") || candidate_identity=$candidate
+    if [ "$candidate_identity" = "$identity" ]; then
+      printf '__CODEX_DEVPOD_PREFLIGHT_%s__%s\n' "$label" "$candidate"
+      printf '__CODEX_DEVPOD_PREFLIGHT_%s_HASH__%s\n' "$label" "$hash"
+      printf '__CODEX_DEVPOD_PREFLIGHT_%s_VERSION__%s\n' "$label" "$version"
+    else
+      set -- "$@" "$label" "$candidate"
+    fi
+  done
+done
+SH
+}
+
+remote_preflight() {
+  remote_ssh --start-services=false --workdir "$1" --command "$(remote_preflight_script)"
 }
 
 # GitHub's release API supplies SHA-256 digests for the per-binary tar.gz assets.
@@ -883,23 +833,25 @@ PY
 acquire_portable_codex() (
   local target=$1
   local cache_base=${XDG_CACHE_HOME:-${HOME:-}/.cache}/codex-devpod/downloads
-  local stage metadata details release_version url cache release_api
-  [[ $target != unsupported ]] || { warn "no official portable target for this container"; return 1; }
-  command -v python3 >/dev/null 2>&1 || { warn "python3 is required on the host for verified portable downloads"; return 1; }
-  [[ $cache_base == /* ]] || { warn "host download cache must be an absolute path"; return 1; }
+  local stage metadata details release_version url cache
+  [[ $target != unsupported ]] || {
+    warn "no official portable target for this container"
+    return 1
+  }
+  command -v python3 >/dev/null 2>&1 || {
+    warn "python3 is required on the host for verified portable downloads"
+    return 1
+  }
+  [[ $cache_base == /* ]] || {
+    warn "host download cache must be an absolute path"
+    return 1
+  }
   mkdir -p "$cache_base" || return 1
   stage=$(mktemp -d "$cache_base/.download.XXXXXX") || return 1
   trap 'rm -rf "$stage"' EXIT
   metadata=$stage/release.json
-  release_api=https://api.github.com/repos/openai/codex/releases/latest
-  if [[ $codex_release != latest ]]; then
-    release_api=https://api.github.com/repos/openai/codex/releases/tags/$codex_release
-  fi
-  if command -v curl >/dev/null 2>&1 &&
-    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-      --connect-timeout 15 --max-time 60 \
-      "$release_api" -o "$metadata"; then
-    :
+  if [[ -n ${release_metadata:-} ]]; then
+    printf '%s\n' "$release_metadata" >"$metadata" || return 1
   elif [[ -f $cache_base/$codex_release-$target.json ]]; then
     warn "$codex_release release lookup unavailable; trying the previously verified portable download"
     cp "$cache_base/$codex_release-$target.json" "$metadata" || return 1
@@ -929,8 +881,49 @@ acquire_portable_codex() (
   printf 'codex-cli %s\t%s\n' "$release_version" "$cache/codex"
 )
 
-SYNCED_REMOTE_CODEX=""
-SYNCED_REMOTE_VERSION=""
+remote_upload_script() {
+  local directory=$1 checksum=$2 version=$3 source=$4 target=$5 receive=$6
+  remote_assignment dir "$directory"
+  remote_assignment expected_hash "$checksum"
+  remote_assignment expected_version "$version"
+  remote_assignment source "$source"
+  remote_assignment receive "$receive"
+  remote_assignment pointer "$remote_cache/codex-devpod/bin/portable-$codex_release-$target"
+  remote_binary_helpers
+  cat <<'SH'
+set -eu
+umask 077
+mkdir -p "$dir"
+tmp=$(mktemp -d "$dir/.codex-upload.XXXXXX")
+trap 'rm -rf "$tmp"' 0
+trap 'exit 1' 1 2 15
+case "$receive" in
+  'gzip -dc') gzip -dc > "$tmp/codex" ;;
+  cat) cat > "$tmp/codex" ;;
+  *) exit 1 ;;
+esac
+installed_hash=$(sha256 "$tmp/codex")
+[ "$installed_hash" = "$expected_hash" ] || { echo 'remote Codex checksum verification failed' >&2; exit 1; }
+chmod 0755 "$tmp/codex"
+if ! installed_version=$(probe_codex "$tmp/codex") || [ "$installed_version" != "$expected_version" ]; then
+  echo 'remote Codex version or capability probe failed' >&2
+  if [ "$source" = host ]; then
+    printf '%s\n' "$installed_hash" > "$tmp/rejected"
+    mv -f "$tmp/rejected" "$dir/host-rejected.sha256"
+  fi
+  exit 1
+fi
+[ ! -d "$dir/codex" ] || { echo 'Codex cache destination is a directory' >&2; exit 1; }
+mv -f "$tmp/codex" "$dir/codex" || { echo 'failed to publish remote Codex' >&2; exit 1; }
+if [ "$source" = portable ]; then
+  ln -s "$dir/codex" "$tmp/portable"
+  [ ! -d "$pointer" ] || exit 1
+  mv -f "$tmp/portable" "$pointer" || { echo 'failed to publish portable Codex pointer' >&2; exit 1; }
+fi
+printf '__CODEX_DEVPOD_INSTALLED_HASH__%s\n' "$installed_hash"
+printf '__CODEX_DEVPOD_INSTALLED_VERSION__%s\n' "$installed_version"
+SH
+}
 
 sync_codex_binary() {
   local binary=$1 expected_version=$2 target=$3 source=$4
@@ -947,46 +940,19 @@ sync_codex_binary() {
   fi
   log "caching $expected_version inside DevPod; this can take some time"
   log "setup: receive temporary file; SHA-256; version and capabilities; atomic publication"
-  install_command="set -eu
-umask 077
-$(remote_binary_helpers)
-dir=$(shell_quote "$remote_dir")
-mkdir -p \"\$dir\"
-tmp=\$(mktemp -d \"\$dir/.codex-upload.XXXXXX\")
-trap 'rm -rf \"\$tmp\"' 0
-trap 'exit 1' 1 2 15
-$receive_command > \"\$tmp/codex\"
-installed_hash=\$(sha256 \"\$tmp/codex\")
-[ \"\$installed_hash\" = $(shell_quote "$expected_hash") ] || { echo 'remote Codex checksum verification failed' >&2; exit 1; }
-chmod 0755 \"\$tmp/codex\"
-if ! installed_version=\$(probe_codex \"\$tmp/codex\") || [ \"\$installed_version\" != $(shell_quote "$expected_version") ]; then
-  echo 'remote Codex version or capability probe failed' >&2
-  if [ $(shell_quote "$source") = host ]; then
-    printf '%s\\n' \"\$installed_hash\" > \"\$tmp/rejected\"
-    mv -f \"\$tmp/rejected\" \"\$dir/host-rejected.sha256\"
-  fi
-  exit 1
-fi
-[ ! -d \"\$dir/codex\" ] || { echo 'Codex cache destination is a directory' >&2; exit 1; }
-mv -f \"\$tmp/codex\" \"\$dir/codex\" || { echo 'failed to publish remote Codex' >&2; exit 1; }
-if [ $(shell_quote "$source") = portable ]; then
-  ln -s \"\$dir/codex\" \"\$tmp/portable\"
-  pointer=$(shell_quote "$remote_cache/codex-devpod/bin/portable-$codex_release-$target")
-  [ ! -d \"\$pointer\" ] || exit 1
-  mv -f \"\$tmp/portable\" \"\$pointer\" || { echo 'failed to publish portable Codex pointer' >&2; exit 1; }
-fi
-printf '__CODEX_DEVPOD_INSTALLED_HASH__%s\\n' \"\$installed_hash\"
-printf '__CODEX_DEVPOD_INSTALLED_VERSION__%s\\n' \"\$installed_version\""
+  install_command=$(remote_upload_script "$remote_dir" "$expected_hash" "$expected_version" "$source" "$target" "$receive_command")
   if [[ $receive_command == 'gzip -dc' ]]; then
     install_output=$(gzip -c "$binary" | remote_ssh --start-services=false --command "$install_command") || return 1
   else
     install_output=$(remote_ssh --start-services=false --command "$install_command" <"$binary") || return 1
   fi
   [[ $(tagged_value "$install_output" '__CODEX_DEVPOD_INSTALLED_HASH__') == "$expected_hash" ]] || {
-    warn "remote Codex checksum verification failed"; return 1;
+    warn "remote Codex checksum verification failed"
+    return 1
   }
   [[ $(tagged_value "$install_output" '__CODEX_DEVPOD_INSTALLED_VERSION__') == "$expected_version" ]] || {
-    warn "remote Codex version verification failed"; return 1;
+    warn "remote Codex version verification failed"
+    return 1
   }
   SYNCED_REMOTE_CODEX=$remote_path
   SYNCED_REMOTE_VERSION=$expected_version
@@ -994,7 +960,7 @@ printf '__CODEX_DEVPOD_INSTALLED_VERSION__%s\\n' \"\$installed_version\""
 
 sync_host_codex() {
   local remote_os=$1 remote_arch=$2 host_hash portable_details target
-  local required_version=${desired_version:-$host_version}
+  local required_version=${desired_version:-${latest_version:-$host_version}}
   target=$preflight_remote_target
   if [[ $preflight_cached_version == "$required_version" && -n $preflight_cached_hash ]]; then
     debug "using cached host Codex binary at $preflight_cached_codex"
@@ -1007,8 +973,8 @@ sync_host_codex() {
     SYNCED_REMOTE_VERSION=$required_version
     return 0
   fi
-  if [[ ( $sync_mode == auto || $codex_release != latest ) && -n $preflight_portable_version && -n $preflight_portable_hash &&
-        ( -z $desired_version || $preflight_portable_version == "$desired_version" ) ]]; then
+  if [[ -n $preflight_portable_version && -n $preflight_portable_hash &&
+    $preflight_portable_version == "$required_version" ]]; then
     debug "using cached portable Codex at $preflight_portable_codex"
     SYNCED_REMOTE_CODEX=$preflight_portable_codex
     SYNCED_REMOTE_VERSION=$preflight_portable_version
@@ -1018,13 +984,18 @@ sync_host_codex() {
     warn "sha256sum/shasum not found; skipping host Codex synchronization"
     return 1
   fi
-  [[ $preflight_remote_sha256 == yes ]] || { warn "sha256sum/shasum not found in DevPod; cannot verify transfers"; return 1; }
+  [[ $preflight_remote_sha256 == yes ]] || {
+    warn "sha256sum/shasum not found in DevPod; cannot verify transfers"
+    return 1
+  }
   if [[ $required_version == "$host_version" && $(uname -s) == "$remote_os" && $(normalize_arch "$(uname -m)") == "$(normalize_arch "$remote_arch")" ]] && is_native_binary "$host_sync_binary"; then
     host_hash=$(sha256_file "$host_sync_binary") || return 1
     if [[ $host_hash == "$preflight_rejected_hash" ||
-          ( $host_hash == "$preflight_cached_hash" && -z $preflight_cached_version ) ||
-          ( $host_hash == "$preflight_legacy_hash" && -z $preflight_legacy_version ) ]]; then
+      ($host_hash == "$preflight_cached_hash" && -z $preflight_cached_version) ||
+      ($host_hash == "$preflight_legacy_hash" && -z $preflight_legacy_version) ]]; then
       debug "skipping known-incompatible host Codex build"
+    elif ! host_binary_compatible "$remote_os" "$remote_arch"; then
+      :
     elif sync_codex_binary "$host_sync_binary" "$host_version" "$target" host; then
       return 0
     else
@@ -1032,232 +1003,18 @@ sync_host_codex() {
     fi
   fi
   portable_details=$(acquire_portable_codex "$target") || return 1
+  # Refreshing latest may resolve to the binary already verified by preflight.
+  if [[ ${portable_details%%$'\t'*} == "$preflight_portable_version" && -n $preflight_portable_hash ]] &&
+    [[ $(sha256_file "${portable_details#*$'\t'}") == "$preflight_portable_hash" ]]; then
+    debug "latest resolves to the verified remote portable cache"
+    SYNCED_REMOTE_CODEX=$preflight_portable_codex
+    SYNCED_REMOTE_VERSION=$preflight_portable_version
+    return 0
+  fi
   sync_codex_binary "${portable_details#*$'\t'}" "${portable_details%%$'\t'*}" "$target" portable
 }
 
-if [[ -z $remote_workdir && $workspace_was_inferred == 1 ]]; then
-  log "reading the DevPod working directory from $local_devcontainer_config"
-  if ! local_workdir_candidate=$(devcontainer_workdir_candidate "$local_devcontainer_config" "$local_project_root"); then
-    warn "could not determine an absolute workspaceFolder from the devcontainer configuration"
-    warn "pass --workdir /absolute/path"
-    exit 1
-  fi
-  remote_workdir=$local_workdir_candidate
-fi
-
-if [[ -z $remote_workdir ]]; then
-  log "detecting the DevPod working directory"
-  if ! remote_workdir=$(detect_remote_workdir_candidate); then
-    warn "could not detect the working directory through the DevPod SSH alias"
-    warn "pass --workdir /absolute/path or set CODEX_DEVPOD_WORKDIR"
-    exit 1
-  fi
-fi
-[[ $remote_workdir == /* ]] || die "the DevPod working directory must be an absolute path"
-validate_single_line "remote workdir" "$remote_workdir"
-
-log "checking DevPod (first setup can take some time)"
-log "checks: pwd; cache path; uname; command -v codex; codex --version; SHA-256 when syncing"
-preflight_started=$SECONDS
-if ! preflight_output=$(remote_preflight "$remote_workdir"); then
-  warn "DevPod could not verify $remote_workdir for $workspace"
-  warn "ensure the DevPod workspace exists, or pass WORKSPACE and --workdir explicitly"
-  exit 1
-fi
-debug "DevPod checks completed in $((SECONDS - preflight_started))s"
-
-verified_remote_workdir=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_WORKDIR__')
-[[ $verified_remote_workdir == /* ]] || die "DevPod returned an invalid working directory"
-validate_single_line "verified remote workdir" "$verified_remote_workdir"
-remote_workdir=$verified_remote_workdir
-
-remote_cache=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHE__')
-[[ $remote_cache == /* ]] || die "the DevPod cache directory must be an absolute path"
-validate_single_line "remote cache directory" "$remote_cache"
-remote_state_dir="$remote_cache/codex-devpod/state"
-
-preflight_remote_os=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_OS__')
-preflight_remote_arch=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_ARCH__')
-preflight_remote_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CODEX__')
-preflight_remote_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CODEX_VERSION__')
-preflight_remote_sha256=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_SHA256__')
-preflight_remote_gzip=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_GZIP__')
-preflight_cached_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED_HASH__')
-preflight_cached_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED_VERSION__')
-preflight_cached_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED__')
-preflight_legacy_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_LEGACY__')
-preflight_legacy_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_LEGACY_HASH__')
-preflight_legacy_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_LEGACY_VERSION__')
-preflight_portable_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_PORTABLE__')
-preflight_portable_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_PORTABLE_HASH__')
-preflight_portable_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_PORTABLE_VERSION__')
-preflight_rejected_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_REJECTED_HASH__')
-preflight_remote_target=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_TARGET__')
-case "$preflight_remote_target" in
-  x86_64-unknown-linux-musl | aarch64-unknown-linux-musl | x86_64-apple-darwin | aarch64-apple-darwin | unsupported) ;;
-  *) die "DevPod returned an invalid binary target" ;;
-esac
-
-validate_single_line "remote OS" "$preflight_remote_os"
-validate_single_line "remote architecture" "$preflight_remote_arch"
-validate_single_line "remote Codex path" "$preflight_remote_codex"
-validate_single_line "remote Codex version" "$preflight_remote_version"
-validate_single_line "cached Codex checksum" "$preflight_cached_hash"
-validate_single_line "cached Codex version" "$preflight_cached_version"
-
-remote_codex=""
-remote_version=""
-
-if [[ -n $requested_remote_codex ]]; then
-  [[ -n $preflight_remote_codex ]] || die "remote Codex executable was not found: $requested_remote_codex"
-  [[ -n $preflight_remote_version ]] || die "remote Codex lacks --remote or exec-server support"
-  [[ -z $desired_version || $preflight_remote_version == "$desired_version" ]] || die "requested remote Codex does not match --version=$codex_release"
-  remote_codex=$preflight_remote_codex
-  remote_version=$preflight_remote_version
-  debug "using requested remote Codex: $remote_codex ($remote_version)"
-else
-  discovered_remote_codex=$preflight_remote_codex
-  remote_version=$preflight_remote_version
-
-  if [[ $sync_mode == never ]]; then
-    [[ -n $remote_version ]] || die "compatible Codex was not found in DevPod; install it or remove --sync=never"
-    [[ -z $desired_version || $remote_version == "$desired_version" ]] || die "container Codex does not match --version=$codex_release and --sync=never disables acquisition"
-    remote_codex=$discovered_remote_codex
-  elif [[ $sync_mode == auto && -n $remote_version && $remote_version == "${desired_version:-$host_version}" ]]; then
-    remote_codex=$discovered_remote_codex
-  else
-    [[ -n $preflight_remote_os && -n $preflight_remote_arch ]] || die "could not detect the DevPod platform"
-
-    if sync_host_codex "$preflight_remote_os" "$preflight_remote_arch"; then
-      remote_codex=$SYNCED_REMOTE_CODEX
-      remote_version=$SYNCED_REMOTE_VERSION
-    elif [[ $sync_mode == always || -n $desired_version ]]; then
-      die "could not synchronize Codex; use --remote-codex with a compatible container executable"
-    elif [[ -n $remote_version ]]; then
-      warn "host is $host_version but DevPod is $remote_version; continuing with the container executable"
-      remote_codex=$discovered_remote_codex
-    else
-      die "compatible Codex was not found in DevPod and portable setup failed; check the errors above or set CODEX_DEVPOD_REMOTE_CODEX"
-    fi
-  fi
-fi
-
-validate_single_line "resolved remote Codex path" "$remote_codex"
-if [[ $remote_version != "$host_version" ]]; then
-  warn "host is $host_version; selected DevPod binary is $remote_version (transport versions differ)"
-fi
-debug "workspace: $workspace"
-debug "workdir: $remote_workdir"
-debug "remote Codex: $remote_codex"
-debug "host Codex: $host_codex ($host_version)"
-
-local_exec_port=${CODEX_DEVPOD_LOCAL_EXEC_PORT:-}
-local_app_port=${CODEX_DEVPOD_LOCAL_APP_PORT:-}
-remote_exec_port=${CODEX_DEVPOD_REMOTE_EXEC_PORT:-}
-
-if [[ -n $local_exec_port ]]; then
-  validate_port CODEX_DEVPOD_LOCAL_EXEC_PORT "$local_exec_port"
-fi
-if [[ -n $local_app_port ]]; then
-  validate_port CODEX_DEVPOD_LOCAL_APP_PORT "$local_app_port"
-fi
-if [[ -n $remote_exec_port ]]; then
-  validate_port CODEX_DEVPOD_REMOTE_EXEC_PORT "$remote_exec_port"
-fi
-
-tcp_probe=nc
-if ! command -v nc >/dev/null 2>&1; then
-  tcp_probe=bash
-  warn "nc not found; using Bash /dev/tcp fallback for local port checks"
-fi
-
-if [[ -z $local_exec_port || -z $local_app_port ]]; then
-  if command -v python3 >/dev/null 2>&1; then
-    local_port_picker=python3
-  elif command -v python >/dev/null 2>&1; then
-    local_port_picker=python
-  else
-    local_port_picker=random
-    warn "python3/python not found; using random high-port probing fallback"
-  fi
-fi
-
-if [[ -n ${CODEX_HOME:-} ]]; then
-  host_codex_home=$CODEX_HOME
-elif [[ -n ${HOME:-} ]]; then
-  host_codex_home=$HOME/.codex
-else
-  die "HOME and CODEX_HOME are both unset"
-fi
-case "$host_codex_home" in
-  /*) ;;
-  *) die "host Codex home must be an absolute path: $host_codex_home" ;;
-esac
-if [[ -e $host_codex_home && ! -d $host_codex_home ]]; then
-  die "host Codex home is not a directory: $host_codex_home"
-fi
-if [[ -d $host_codex_home ]]; then
-  host_codex_home=$(CDPATH= cd -- "$host_codex_home" && pwd -P) || die "could not resolve the host Codex home"
-fi
-validate_single_line "host Codex home" "$host_codex_home"
-host_launch_cwd=$(pwd -P) || die "could not resolve the host working directory"
-validate_single_line "host working directory" "$host_launch_cwd"
-
-app_server_args=(app-server)
-if [[ -f $host_codex_home/config.toml ]]; then
-  while IFS= read -r mcp_server_key; do
-    [[ -n $mcp_server_key ]] || continue
-    app_server_args+=(
-      -c "mcp_servers.${mcp_server_key}.cwd=$(toml_quote "$host_launch_cwd")"
-    )
-  done < <(
-    awk '
-      function emit_server() {
-        if (server_key != "" && has_command && !has_cwd) {
-          print server_key
-        }
-      }
-      /^[[:space:]]*\[/ {
-        emit_server()
-        server_key = ""
-        has_command = 0
-        has_cwd = 0
-        header = $0
-        if (sub(/^[[:space:]]*\[mcp_servers\./, "", header)) {
-          sub(/\][[:space:]]*(#.*)?$/, "", header)
-          if (header !~ /\]/) {
-            server_key = header
-          }
-        }
-      }
-      server_key != "" && /^[[:space:]]*command[[:space:]]*=/ { has_command = 1 }
-      server_key != "" && /^[[:space:]]*cwd[[:space:]]*=/ { has_cwd = 1 }
-      END { emit_server() }
-    ' "$host_codex_home/config.toml"
-  )
-fi
-
-runtime_dir=$(mktemp -d "${TMPDIR:-/tmp}/codex-devpod.XXXXXX") || die "could not create a runtime directory"
-remote_log="$runtime_dir/devpod-exec-server.log"
-tunnel_log="$runtime_dir/devpod-tunnel.log"
-app_log="$runtime_dir/app-server.log"
-app_token_file="$runtime_dir/app-server.token"
-app_codex_home="$runtime_dir/codex-home"
-app_environments_file="$app_codex_home/environments.toml"
-remote_pid=""
-tunnel_pid=""
-app_pid=""
-
-if command -v openssl >/dev/null 2>&1; then
-  app_token=$(openssl rand -hex 32)
-else
-  warn "openssl not found; using /dev/urandom with od fallback for token generation"
-  app_token=$(LC_ALL=C od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
-fi
-[[ $app_token =~ ^[0-9a-fA-F]{64}$ ]] || die "could not generate an app-server authentication token"
-printf '%s\n' "$app_token" >"$app_token_file"
-
-cleanup() {
+cleanup_runtime() {
   local status=$?
   trap - EXIT INT TERM HUP
 
@@ -1276,11 +1033,6 @@ cleanup() {
 
   exit "$status"
 }
-
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
 
 start_remote_exec_server() {
   local quoted_codex
@@ -1457,22 +1209,565 @@ start_app_server() {
   return 1
 }
 
-log "starting isolated execution in DevPod workspace '$workspace'"
-start_execution_transport || die "could not start the DevPod exec-server tunnel"
-start_app_server || die "could not start the host app-server"
+initialize_program() {
+  readonly PROGRAM_NAME="codex-devpod"
+  readonly PROGRAM_VERSION="0.1.3"
+  readonly ANSI_RESET=$'\033[0m'
+  readonly ANSI_BLUE=$'\033[34m'
+  readonly ANSI_ORANGE=$'\033[38;5;208m'
+  readonly ANSI_RED=$'\033[31m'
 
-tui_args=(
-  --remote "ws://127.0.0.1:$local_app_port"
-  --remote-auth-token-env CODEX_DEVPOD_APP_TOKEN
-  -C "$remote_workdir"
+  color_enabled=0
+  if [[ -t 2 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then
+    color_enabled=1
+  fi
+}
+
+initialize_options() {
+  tcp_probe=""
+  local_port_picker=""
+
+  local_project_root=""
+  local_devcontainer_config=""
+  devcontainer_discovery_error=""
+
+  release_metadata=""
+  latest_version=""
+  SYNCED_REMOTE_CODEX=""
+  SYNCED_REMOTE_VERSION=""
+
+  workspace=""
+  workspace_was_inferred=0
+  context=${CODEX_DEVPOD_CONTEXT:-}
+  remote_workdir=${CODEX_DEVPOD_WORKDIR:-}
+  requested_remote_codex=${CODEX_DEVPOD_REMOTE_CODEX:-}
+  sync_mode=${CODEX_DEVPOD_SYNC:-auto}
+  codex_release=${CODEX_DEVPOD_VERSION:-latest}
+  ready_timeout=${CODEX_DEVPOD_TIMEOUT:-20}
+  debug_enabled=0
+  keep_logs=0
+  codex_args=()
+  codex_arg_count=0
+
+  if is_true "${CODEX_DEVPOD_DEBUG:-}"; then
+    debug_enabled=1
+    keep_logs=1
+  fi
+  if is_true "${CODEX_DEVPOD_KEEP_LOGS:-}"; then
+    keep_logs=1
+  fi
+}
+
+parse_options() {
+  while (($# > 0)); do
+    case "$1" in
+      --context)
+        require_value "$1" "${2:-}"
+        context=$2
+        shift 2
+        ;;
+      --context=*)
+        context=${1#*=}
+        require_value --context "$context"
+        shift
+        ;;
+      --workdir)
+        require_value "$1" "${2:-}"
+        remote_workdir=$2
+        shift 2
+        ;;
+      --workdir=*)
+        remote_workdir=${1#*=}
+        require_value --workdir "$remote_workdir"
+        shift
+        ;;
+      --remote-codex)
+        require_value "$1" "${2:-}"
+        requested_remote_codex=$2
+        shift 2
+        ;;
+      --remote-codex=*)
+        requested_remote_codex=${1#*=}
+        require_value --remote-codex "$requested_remote_codex"
+        shift
+        ;;
+      --sync)
+        require_value "$1" "${2:-}"
+        sync_mode=$2
+        shift 2
+        ;;
+      --sync=*)
+        sync_mode=${1#*=}
+        require_value --sync "$sync_mode"
+        shift
+        ;;
+      --debug)
+        debug_enabled=1
+        keep_logs=1
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --version=*)
+        codex_release=${1#*=}
+        require_value --version "$codex_release"
+        shift
+        ;;
+      -V | --version)
+        printf '%s %s\n' "$PROGRAM_NAME" "$PROGRAM_VERSION"
+        exit 0
+        ;;
+      --)
+        shift
+        codex_args=("$@")
+        codex_arg_count=$#
+        break
+        ;;
+      -*)
+        die "unknown option: $1"
+        ;;
+      *)
+        workspace=$1
+        shift
+        if (($# > 0)) && [[ $1 == -- ]]; then
+          shift
+        fi
+        codex_args=("$@")
+        codex_arg_count=$#
+        break
+        ;;
+    esac
+  done
+}
+
+validate_options() {
+  case "$sync_mode" in
+    auto | always | never) ;;
+    *) die "--sync must be auto, always, or never" ;;
+  esac
+
+  desired_version=''
+  if [[ $codex_release != latest ]]; then
+    codex_release=${codex_release#rust-v}
+    [[ $codex_release =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha(\.[0-9]+){0,2}|beta(\.[0-9]+)?))?$ ]] || die "--version= must be latest or a Codex release tag such as rust-v0.153.4"
+    desired_version="codex-cli $codex_release"
+    codex_release=rust-v$codex_release
+  fi
+
+  [[ $ready_timeout =~ ^[0-9]+$ ]] || die "CODEX_DEVPOD_TIMEOUT must be an integer"
+  ((${#ready_timeout} <= 3)) || die "CODEX_DEVPOD_TIMEOUT must be between 1 and 300"
+  ready_timeout=$((10#$ready_timeout))
+  ((ready_timeout >= 1 && ready_timeout <= 300)) || die "CODEX_DEVPOD_TIMEOUT must be between 1 and 300"
+
+  validate_single_line "workspace" "$workspace"
+  validate_single_line "context" "$context"
+  validate_single_line "remote workdir" "$remote_workdir"
+  validate_single_line "remote Codex path" "$requested_remote_codex"
+
+  local_exec_port=${CODEX_DEVPOD_LOCAL_EXEC_PORT:-}
+  local_app_port=${CODEX_DEVPOD_LOCAL_APP_PORT:-}
+  remote_exec_port=${CODEX_DEVPOD_REMOTE_EXEC_PORT:-}
+
+  if [[ -n $local_exec_port ]]; then
+    validate_port CODEX_DEVPOD_LOCAL_EXEC_PORT "$local_exec_port"
+  fi
+  if [[ -n $local_app_port ]]; then
+    validate_port CODEX_DEVPOD_LOCAL_APP_PORT "$local_app_port"
+  fi
+  if [[ -n $remote_exec_port ]]; then
+    validate_port CODEX_DEVPOD_REMOTE_EXEC_PORT "$remote_exec_port"
+  fi
+
+  if [[ -n $remote_workdir && $remote_workdir != /* ]]; then
+    die "the DevPod working directory must be an absolute path"
+  fi
+  if [[ -n $local_exec_port && -n $local_app_port ]] && ((10#$local_exec_port == 10#$local_app_port)); then
+    die "local app-server and exec-server ports must differ"
+  fi
+}
+
+resolve_workspace() {
+  if [[ -z $workspace ]]; then
+    workspace_was_inferred=1
+    if find_local_devcontainer; then
+      workspace=$local_project_root
+    else
+      discovery_status=$?
+      if [[ $discovery_status == 2 ]]; then
+        warn "$devcontainer_discovery_error"
+      else
+        warn "no devcontainer configuration found from the current directory"
+      fi
+      warn "pass WORKSPACE explicitly"
+      exit 2
+    fi
+  fi
+}
+
+resolve_host_home() {
+  if [[ -n ${CODEX_HOME:-} ]]; then
+    host_codex_home=$CODEX_HOME
+  elif [[ -n ${HOME:-} ]]; then
+    host_codex_home=$HOME/.codex
+  else
+    die "HOME and CODEX_HOME are both unset"
+  fi
+  case "$host_codex_home" in
+    /*) ;;
+    *) die "host Codex home must be an absolute path: $host_codex_home" ;;
+  esac
+  if [[ -e $host_codex_home && ! -d $host_codex_home ]]; then
+    die "host Codex home is not a directory: $host_codex_home"
+  fi
+  if [[ -d $host_codex_home ]]; then
+    host_codex_home=$(CDPATH='' cd -- "$host_codex_home" && pwd -P) || die "could not resolve the host Codex home"
+  fi
+  validate_single_line "host Codex home" "$host_codex_home"
+  host_launch_cwd=$(pwd -P) || die "could not resolve the host working directory"
+  validate_single_line "host working directory" "$host_launch_cwd"
+}
+
+check_host_codex() {
+  devpod_executable=$(resolve_executable "${CODEX_DEVPOD_DEVPOD:-devpod}") || die "DevPod CLI was not found"
+  host_codex=$(resolve_executable "${CODEX_DEVPOD_CODEX:-codex}") || die "host Codex CLI was not found"
+  host_sync_binary=$(resolve_executable "${CODEX_DEVPOD_HOST_BINARY:-$host_codex}") || die "host Codex binary was not found"
+
+  host_help=$("$host_codex" --help 2>&1) || die "failed to run host Codex"
+  [[ $host_help == *"--remote"* ]] || die "host Codex does not support --remote"
+  [[ $host_help == *"--remote-auth-token-env"* ]] || die "host Codex lacks authenticated remote TUI support"
+  host_app_help=$("$host_codex" app-server --help 2>&1) || die "host Codex does not support app-server"
+  [[ $host_app_help == *"--listen"* ]] || die "host Codex lacks app-server WebSocket support"
+  [[ $host_app_help == *"--ws-auth"* && $host_app_help == *"--ws-token-file"* ]] || die "host Codex lacks authenticated app-server support"
+  host_exec_help=$("$host_codex" exec-server --help 2>&1) || die "host Codex does not include exec-server"
+  [[ $host_exec_help == *"--listen"* ]] || die "host Codex exec-server lacks WebSocket support"
+
+  host_version=$("$host_codex" --version 2>&1 | sed '/^[[:space:]]*$/d' | tail -n 1 | tr -d '\r')
+  [[ -n $host_version ]] || die "could not determine the host Codex version"
+  host_version_slug=$(printf '%s' "$host_version" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')
+
+  devpod_base=("$devpod_executable")
+  if [[ -n $context ]]; then
+    devpod_base+=(--context "$context")
+  fi
+  devpod_base+=(--silent)
+}
+
+resolve_remote_workdir() {
+  if [[ -z $remote_workdir && $workspace_was_inferred == 1 ]]; then
+    log "reading the DevPod working directory from $local_devcontainer_config"
+    if ! local_workdir_candidate=$(devcontainer_workdir_candidate "$local_devcontainer_config" "$local_project_root"); then
+      warn "could not determine an absolute workspaceFolder from the devcontainer configuration"
+      warn "pass --workdir /absolute/path"
+      exit 1
+    fi
+    remote_workdir=$local_workdir_candidate
+  fi
+
+  if [[ -z $remote_workdir ]]; then
+    log "detecting the DevPod working directory"
+    if ! remote_workdir=$(detect_remote_workdir_candidate); then
+      warn "could not detect the working directory through the DevPod SSH alias"
+      warn "pass --workdir /absolute/path or set CODEX_DEVPOD_WORKDIR"
+      exit 1
+    fi
+  fi
+  [[ $remote_workdir == /* ]] || die "the DevPod working directory must be an absolute path"
+  validate_single_line "remote workdir" "$remote_workdir"
+}
+
+inspect_remote() {
+  log "checking DevPod (first setup can take some time)"
+  log "checks: pwd; cache path; uname; command -v codex; codex --version; SHA-256 when syncing"
+  preflight_started=$SECONDS
+  if ! preflight_output=$(remote_preflight "$remote_workdir"); then
+    warn "DevPod could not verify $remote_workdir for $workspace"
+    warn "ensure the DevPod workspace exists, or pass WORKSPACE and --workdir explicitly"
+    exit 1
+  fi
+  debug "DevPod checks completed in $((SECONDS - preflight_started))s"
+
+  verified_remote_workdir=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_WORKDIR__')
+  [[ $verified_remote_workdir == /* ]] || die "DevPod returned an invalid working directory"
+  validate_single_line "verified remote workdir" "$verified_remote_workdir"
+  remote_workdir=$verified_remote_workdir
+
+  remote_cache=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHE__')
+  [[ $remote_cache == /* ]] || die "the DevPod cache directory must be an absolute path"
+  validate_single_line "remote cache directory" "$remote_cache"
+  remote_state_dir="$remote_cache/codex-devpod/state"
+
+  preflight_remote_os=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_OS__')
+  preflight_remote_arch=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_ARCH__')
+  preflight_remote_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CODEX__')
+  preflight_remote_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CODEX_VERSION__')
+  preflight_remote_sha256=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_SHA256__')
+  preflight_remote_gzip=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_GZIP__')
+  preflight_cached_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED_HASH__')
+  preflight_cached_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED_VERSION__')
+  preflight_cached_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED__')
+  preflight_legacy_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_LEGACY__')
+  preflight_legacy_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_LEGACY_HASH__')
+  preflight_legacy_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_LEGACY_VERSION__')
+  preflight_portable_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_PORTABLE__')
+  preflight_portable_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_PORTABLE_HASH__')
+  preflight_portable_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_PORTABLE_VERSION__')
+  preflight_rejected_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_REJECTED_HASH__')
+  preflight_remote_target=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_TARGET__')
+  case "$preflight_remote_target" in
+    x86_64-unknown-linux-musl | aarch64-unknown-linux-musl | x86_64-apple-darwin | aarch64-apple-darwin | unsupported) ;;
+    *) die "DevPod returned an invalid binary target" ;;
+  esac
+
+  validate_single_line "remote OS" "$preflight_remote_os"
+  validate_single_line "remote architecture" "$preflight_remote_arch"
+  validate_single_line "remote Codex path" "$preflight_remote_codex"
+  validate_single_line "remote Codex version" "$preflight_remote_version"
+  validate_single_line "cached Codex checksum" "$preflight_cached_hash"
+  validate_single_line "cached Codex version" "$preflight_cached_version"
+}
+
+# Compare numeric release components; a stable release follows its prereleases.
+version_is_newer() {
+  LC_ALL=C awk -v left="${1#codex-cli }" -v right="${2#codex-cli }" 'BEGIN {
+    pattern = "^[0-9]+\\.[0-9]+\\.[0-9]+(-(alpha|beta)(\\.[0-9]+)*|)$"
+    if (left !~ pattern || right !~ pattern) exit 1
+    nl = split(left, l, /[.-]/); nr = split(right, r, /[.-]/)
+    for (i = 1; i <= 3; i++) if (l[i] + 0 != r[i] + 0) exit !(l[i] + 0 > r[i] + 0)
+    if (nl == 3 || nr == 3) exit !(nl == 3 && nr != 3)
+    if (l[4] != r[4]) exit !(l[4] > r[4])
+    for (i = 5; i <= nl || i <= nr; i++) if (l[i] + 0 != r[i] + 0) exit !(l[i] + 0 > r[i] + 0)
+    exit 1
+  }'
+}
+
+check_release() {
+  local release_api tag
+  release_metadata=''
+  latest_version=''
+  release_api=https://api.github.com/repos/openai/codex/releases/latest
+  if [[ $codex_release != latest ]]; then
+    release_api=https://api.github.com/repos/openai/codex/releases/tags/$codex_release
+  fi
+  log "checking $codex_release Codex release (5-second timeout)"
+  if command -v curl >/dev/null 2>&1 &&
+    release_metadata=$(curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      --connect-timeout 5 --max-time 5 "$release_api") &&
+    tag=$(jsonc_string_property /dev/stdin tag_name <<<"$release_metadata") &&
+    { [[ $codex_release == latest && $tag =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+      [[ $codex_release != latest && $tag == "$codex_release" ]]; }; then
+    latest_version="codex-cli ${tag#rust-v}"
+    return 0
+  fi
+  release_metadata=''
+  warn "could not check $codex_release within 5 seconds (network, metadata, or curl unavailable)"
+  return 1
+}
+
+confirm_codex_update() (
+  local answer=''
+  if ! { exec 3<>/dev/tty; } 2>/dev/null; then
+    log "keeping $remote_version; use --sync=always to update without a terminal"
+    return 1
+  fi
+  printf '%s: DevPod has %s; latest is %s. Update? [y/N] ' "$PROGRAM_NAME" "$remote_version" "$latest_version" >&3
+  IFS= read -r answer <&3 || answer=''
+  case "$answer" in y | Y | yes | Yes | YES) return 0 ;; *) return 1 ;; esac
 )
-if ((codex_arg_count > 0)); then
-  tui_args+=("${codex_args[@]}")
+
+consider_remote_codex() {
+  local path=$1 version=$2
+  [[ -n $path && -n $version ]] || return 0
+  [[ -z $desired_version || $version == "$desired_version" ]] || return 0
+  if [[ -z $remote_version ]] || version_is_newer "$version" "$remote_version"; then
+    remote_codex=$path
+    remote_version=$version
+  fi
+}
+
+select_remote_codex() {
+  remote_codex=''
+  remote_version=''
+  release_metadata=''
+  latest_version=''
+  if [[ -n $requested_remote_codex ]]; then
+    [[ -n $preflight_remote_codex ]] || die "remote Codex executable was not found: $requested_remote_codex"
+    [[ -n $preflight_remote_version ]] || die "remote Codex lacks --remote or exec-server support"
+    [[ -z $desired_version || $preflight_remote_version == "$desired_version" ]] || die "requested remote Codex does not match --version=$codex_release"
+    remote_codex=$preflight_remote_codex
+    remote_version=$preflight_remote_version
+    return 0
+  fi
+  consider_remote_codex "$preflight_remote_codex" "$preflight_remote_version"
+  if [[ -n $preflight_cached_hash ]]; then
+    consider_remote_codex "$preflight_cached_codex" "$preflight_cached_version"
+  fi
+  if [[ -n $preflight_legacy_hash ]]; then
+    consider_remote_codex "$preflight_legacy_codex" "$preflight_legacy_version"
+  fi
+  if [[ -n $preflight_portable_hash ]]; then
+    consider_remote_codex "$preflight_portable_codex" "$preflight_portable_version"
+  fi
+  if [[ $sync_mode == never ]]; then
+    [[ -n $remote_version ]] || die "compatible container Codex does not match --version=$codex_release or is missing; --sync=never disables acquisition"
+    return 0
+  fi
+  if [[ -n $desired_version && $remote_version == "$desired_version" ]]; then
+    return 0
+  fi
+  if ! check_release; then
+    if [[ -n $remote_version ]]; then
+      warn "keeping existing $remote_version in DevPod"
+      return 0
+    fi
+  elif [[ -n $remote_version ]]; then
+    if [[ $remote_version == "$latest_version" ]] || version_is_newer "$remote_version" "$latest_version"; then
+      debug "container Codex is already current: $remote_version"
+      return 0
+    fi
+    if [[ $sync_mode == auto ]] && ! confirm_codex_update; then
+      log "using existing $remote_version in DevPod"
+      return 0
+    fi
+  fi
+  if sync_host_codex "$preflight_remote_os" "$preflight_remote_arch"; then
+    remote_codex=$SYNCED_REMOTE_CODEX
+    remote_version=$SYNCED_REMOTE_VERSION
+  elif [[ $sync_mode == auto && -n $remote_version && -z $desired_version ]]; then
+    warn "update failed; keeping existing $remote_version in DevPod"
+  else
+    die "could not set up compatible Codex in DevPod; check the errors above or use --remote-codex"
+  fi
+  validate_single_line "resolved remote Codex path" "$remote_codex"
+}
+
+prepare_local_runtime() {
+  tcp_probe=nc
+  if ! command -v nc >/dev/null 2>&1; then
+    tcp_probe=bash
+    warn "nc not found; using Bash /dev/tcp fallback for local port checks"
+  fi
+
+  if [[ -z $local_exec_port || -z $local_app_port ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      local_port_picker=python3
+    elif command -v python >/dev/null 2>&1; then
+      local_port_picker=python
+    else
+      local_port_picker=random
+      warn "python3/python not found; using random high-port probing fallback"
+    fi
+  fi
+
+  app_server_args=(app-server)
+  if [[ -f $host_codex_home/config.toml ]]; then
+    while IFS= read -r mcp_server_key; do
+      [[ -n $mcp_server_key ]] || continue
+      app_server_args+=(
+        -c "mcp_servers.${mcp_server_key}.cwd=$(toml_quote "$host_launch_cwd")"
+      )
+    done < <(
+      awk '
+      function emit_server() {
+        if (server_key != "" && has_command && !has_cwd) {
+          print server_key
+        }
+      }
+      /^[[:space:]]*\[/ {
+        emit_server()
+        server_key = ""
+        has_command = 0
+        has_cwd = 0
+        header = $0
+        if (sub(/^[[:space:]]*\[mcp_servers\./, "", header)) {
+          sub(/\][[:space:]]*(#.*)?$/, "", header)
+          if (header !~ /\]/) {
+            server_key = header
+          }
+        }
+      }
+      server_key != "" && /^[[:space:]]*command[[:space:]]*=/ { has_command = 1 }
+      server_key != "" && /^[[:space:]]*cwd[[:space:]]*=/ { has_cwd = 1 }
+      END { emit_server() }
+    ' "$host_codex_home/config.toml"
+    )
+  fi
+
+  runtime_dir=$(mktemp -d "${TMPDIR:-/tmp}/codex-devpod.XXXXXX") || die "could not create a runtime directory"
+  remote_log="$runtime_dir/devpod-exec-server.log"
+  tunnel_log="$runtime_dir/devpod-tunnel.log"
+  app_log="$runtime_dir/app-server.log"
+  app_token_file="$runtime_dir/app-server.token"
+  app_codex_home="$runtime_dir/codex-home"
+  app_environments_file="$app_codex_home/environments.toml"
+  remote_pid=""
+  tunnel_pid=""
+  app_pid=""
+
+  trap cleanup_runtime EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+
+  if command -v openssl >/dev/null 2>&1; then
+    app_token=$(openssl rand -hex 32)
+  else
+    warn "openssl not found; using /dev/urandom with od fallback for token generation"
+    app_token=$(LC_ALL=C od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+  fi
+  [[ $app_token =~ ^[0-9a-fA-F]{64}$ ]] || die "could not generate an app-server authentication token"
+  printf '%s\n' "$app_token" >"$app_token_file"
+}
+
+run_codex() {
+  log "starting isolated execution in DevPod workspace '$workspace'"
+  start_execution_transport || die "could not start the DevPod exec-server tunnel"
+  start_app_server || die "could not start the host app-server"
+
+  tui_args=(
+    --remote "ws://127.0.0.1:$local_app_port"
+    --remote-auth-token-env CODEX_DEVPOD_APP_TOKEN
+    -C "$remote_workdir"
+  )
+  if ((codex_arg_count > 0)); then
+    tui_args+=("${codex_args[@]}")
+  fi
+
+  set +e
+  CODEX_DEVPOD_APP_TOKEN="$app_token" "$host_codex" "${tui_args[@]}"
+  tui_status=$?
+  set -e
+
+  exit "$tui_status"
+}
+
+# Keep shell options, traps, and startup out of the caller when sourced.
+main() {
+  set -Eeuo pipefail
+  umask 077
+  initialize_program
+  initialize_options
+  parse_options "$@"
+  validate_options
+  resolve_workspace
+  resolve_host_home
+  check_host_codex
+  resolve_remote_workdir
+  inspect_remote
+  select_remote_codex
+  if [[ $remote_version != "$host_version" ]]; then
+    warn "host is $host_version; selected DevPod binary is $remote_version (transport versions differ)"
+  fi
+  debug "workspace: $workspace"
+  debug "workdir: $remote_workdir"
+  debug "remote Codex: $remote_codex"
+  debug "host Codex: $host_codex ($host_version)"
+
+  prepare_local_runtime
+  run_codex
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
 fi
-
-set +e
-CODEX_DEVPOD_APP_TOKEN="$app_token" "$host_codex" "${tui_args[@]}"
-tui_status=$?
-set -e
-
-exit "$tui_status"
