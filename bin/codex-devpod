@@ -1531,7 +1531,7 @@ inspect_remote() {
 # Compare numeric release components; a stable release follows its prereleases.
 version_is_newer() {
   LC_ALL=C awk -v left="${1#codex-cli }" -v right="${2#codex-cli }" 'BEGIN {
-    pattern = "^[0-9]+\\.[0-9]+\\.[0-9]+(-(alpha|beta)(\\.[0-9]+)*|)$"
+    pattern = "^[0-9]+\\.[0-9]+\\.[0-9]+(-(alpha|beta)(\\.[0-9]+)*)?$"
     if (left !~ pattern || right !~ pattern) exit 1
     nl = split(left, l, /[.-]/); nr = split(right, r, /[.-]/)
     for (i = 1; i <= 3; i++) if (l[i] + 0 != r[i] + 0) exit !(l[i] + 0 > r[i] + 0)

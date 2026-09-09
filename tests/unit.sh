@@ -77,9 +77,23 @@
     fi
     assert_contains "$test_root/selection.log" 'does not match --version=rust-v8.8.8'
   done
-  version_is_newer 'codex-cli 0.154.0' 'codex-cli 0.153.9' || fail 'numeric version comparison failed'
-  version_is_newer 'codex-cli 0.154.0' 'codex-cli 0.154.0-alpha.9' || fail 'stable release did not follow prerelease'
-  version_is_newer 'codex-cli 0.154.0-beta.10' 'codex-cli 0.154.0-beta.2' || fail 'prerelease numbers compared lexically'
-  if version_is_newer 'codex-cli 0.153.9' 'codex-cli 0.154.0'; then fail 'older version considered newer'; fi
+  check_version_comparison() {
+    local expected_status=$1 left=$2 right=$3 status=0
+    version_is_newer "$left" "$right" || status=$?
+    [[ $status -eq $expected_status ]] ||
+      fail "version comparison '$left' > '$right' returned $status; expected $expected_status"
+  }
+  check_version_comparison 0 'codex-cli 0.154.0' 'codex-cli 0.153.9'
+  check_version_comparison 0 'codex-cli 0.154.10' 'codex-cli 0.154.9'
+  check_version_comparison 0 'codex-cli 0.154.0' 'codex-cli 0.154.0-alpha.9'
+  check_version_comparison 0 'codex-cli 0.154.0-beta' 'codex-cli 0.154.0-alpha'
+  check_version_comparison 0 'codex-cli 0.154.0-beta.10' 'codex-cli 0.154.0-beta.2'
+  check_version_comparison 1 'codex-cli 0.153.9' 'codex-cli 0.154.0'
+  check_version_comparison 1 'codex-cli 0.154.0' 'codex-cli 0.154.0'
+  check_version_comparison 1 'codex-cli 0.154.0-alpha.9' 'codex-cli 0.154.0'
+  for version in '0.154' '0.154.0-' '0.154.0-alpha.' '0.154.0-gamma' '0x154x0'; do
+    check_version_comparison 1 "codex-cli $version" 'codex-cli 0.154.0'
+    check_version_comparison 1 'codex-cli 0.154.0' "codex-cli $version"
+  done
   printf '%s\n' 'Local parser, sourceability, and selection regressions passed.'
 )
