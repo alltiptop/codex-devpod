@@ -706,6 +706,19 @@ printf '__CODEX_DEVPOD_PREFLIGHT_CACHE__%s\n' "$remote_cache"
 printf '__CODEX_DEVPOD_PREFLIGHT_OS__%s\n' "$remote_os"
 printf '__CODEX_DEVPOD_PREFLIGHT_ARCH__%s\n' "$remote_arch"
 printf '__CODEX_DEVPOD_PREFLIGHT_TARGET__%s\n' "$target"
+if [ "$remote_os" = Linux ]; then
+  has_bwrap=no
+  if command -v bwrap >/dev/null 2>&1; then has_bwrap=yes; fi
+  printf '__CODEX_DEVPOD_PREFLIGHT_BWRAP__%s\n' "$has_bwrap"
+  if [ "$has_bwrap" = no ]; then
+    for manager in apk apt-get apt dnf microdnf yum; do
+      if command -v "$manager" >/dev/null 2>&1; then
+        printf '__CODEX_DEVPOD_PREFLIGHT_PACKAGE_MANAGER__%s\n' "$manager"
+        break
+      fi
+    done
+  fi
+fi
 has_sha256=no
 if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then has_sha256=yes; fi
 printf '__CODEX_DEVPOD_PREFLIGHT_SHA256__%s\n' "$has_sha256"
@@ -1479,7 +1492,7 @@ resolve_remote_workdir() {
 
 inspect_remote() {
   log "checking DevPod (first setup can take some time)"
-  log "checks: pwd; cache path; uname; command -v codex; codex --version; SHA-256 when syncing"
+  log "checks: pwd; cache path; uname; command -v codex; codex --version; bwrap on Linux; SHA-256 when syncing"
   preflight_started=$SECONDS
   if ! preflight_output=$(remote_preflight "$remote_workdir"); then
     warn "DevPod could not verify $remote_workdir for $workspace"
@@ -1504,6 +1517,8 @@ inspect_remote() {
   preflight_remote_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CODEX_VERSION__')
   preflight_remote_sha256=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_SHA256__')
   preflight_remote_gzip=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_GZIP__')
+  preflight_remote_bwrap=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_BWRAP__')
+  preflight_package_manager=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_PACKAGE_MANAGER__')
   preflight_cached_hash=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED_HASH__')
   preflight_cached_version=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED_VERSION__')
   preflight_cached_codex=$(tagged_value "$preflight_output" '__CODEX_DEVPOD_PREFLIGHT_CACHED__')
@@ -1526,6 +1541,114 @@ inspect_remote() {
   validate_single_line "remote Codex version" "$preflight_remote_version"
   validate_single_line "cached Codex checksum" "$preflight_cached_hash"
   validate_single_line "cached Codex version" "$preflight_cached_version"
+}
+
+choose_missing_bwrap_mode() (
+  local answer
+  if ! { exec 3<>/dev/tty; } 2>/dev/null; then
+    warn "an interactive terminal is required to choose how to continue without bwrap"
+    return 1
+  fi
+  printf '%s\n' \
+    '  1. Exit and install Bubblewrap in the container (recommended)' \
+    '  2. Continue without Codex sandbox (container isolation only)' \
+    '  3. Continue with read-only sandbox (approvals on request)' >&3
+  while :; do
+    printf '%s: Choose [1/2/3] (default: 1): ' "$PROGRAM_NAME" >&3
+    IFS= read -r answer <&3 || answer=1
+    case "$answer" in
+      '' | 1)
+        printf '%s\n' exit
+        return 0
+        ;;
+      2)
+        printf '%s\n' full
+        return 0
+        ;;
+      3)
+        printf '%s\n' limited
+        return 0
+        ;;
+      *) printf '%s\n' 'Enter 1, 2, or 3.' >&3 ;;
+    esac
+  done
+)
+
+# Apply the selected mode without leaving conflicting forwarded CLI shortcuts.
+set_codex_sandbox_mode() {
+  local mode=$1 index=0 argument parsing=1
+  local updated=(--sandbox "$mode")
+  if [[ $mode == read-only ]]; then updated+=(--ask-for-approval on-request); fi
+  while ((index < codex_arg_count)); do
+    argument=${codex_args[$index]}
+    if ((parsing)); then
+      case "$argument" in
+        --) parsing=0 ;;
+        --sandbox | -s)
+          index=$((index + 2))
+          continue
+          ;;
+        --sandbox=* | -s?* | --full-auto | --approve-for-me | --dangerously-bypass-approvals-and-sandbox | --yolo)
+          index=$((index + 1))
+          continue
+          ;;
+        --ask-for-approval | -a)
+          if [[ $mode == read-only ]]; then
+            index=$((index + 2))
+            continue
+          fi
+          ;;
+        --ask-for-approval=* | -a?*)
+          if [[ $mode == read-only ]]; then
+            index=$((index + 1))
+            continue
+          fi
+          ;;
+      esac
+    fi
+    updated+=("$argument")
+    index=$((index + 1))
+  done
+  codex_args=("${updated[@]}")
+  codex_arg_count=${#codex_args[@]}
+}
+
+configure_remote_sandbox() {
+  local instruction='' choice
+  [[ $preflight_remote_os == Linux ]] || return 0
+  case "$preflight_remote_bwrap" in
+    yes) return 0 ;;
+    no) ;;
+    *) die "DevPod returned an invalid bwrap check result" ;;
+  esac
+  warn "bwrap (Bubblewrap) was not found in the container"
+  case "$preflight_package_manager" in
+    apk) instruction='RUN apk add --no-cache bubblewrap' ;;
+    apt-get | apt) instruction="RUN $preflight_package_manager update && $preflight_package_manager install -y bubblewrap" ;;
+    dnf | microdnf | yum) instruction="RUN $preflight_package_manager install -y bubblewrap" ;;
+  esac
+  if [[ -n $instruction ]]; then
+    log "add this to the Dockerfile as root (before USER), then rebuild the devcontainer:"
+    printf '  %s\n' "$instruction" >&2
+  else
+    log "install the bubblewrap package in your Dockerfile, then rebuild the devcontainer (package manager not detected)"
+  fi
+  warn "without bwrap, sandboxed commands may fail; approval to run outside the sandbox may be needed"
+  choice=$(choose_missing_bwrap_mode) || die "stopped before starting Codex"
+  case "$choice" in
+    exit)
+      log "stopped; install Bubblewrap and run codex-devpod again"
+      exit 0
+      ;;
+    full)
+      set_codex_sandbox_mode danger-full-access
+      log "continuing without Codex sandbox; approval policy unchanged"
+      ;;
+    limited)
+      set_codex_sandbox_mode read-only
+      log "continuing with read-only sandbox and approvals on request"
+      ;;
+  esac
 }
 
 # Compare numeric release components; a stable release follows its prereleases.
@@ -1755,6 +1878,7 @@ main() {
   check_host_codex
   resolve_remote_workdir
   inspect_remote
+  configure_remote_sandbox
   select_remote_codex
   if [[ $remote_version != "$host_version" ]]; then
     warn "host is $host_version; selected DevPod binary is $remote_version (transport versions differ)"

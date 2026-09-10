@@ -48,4 +48,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Test
-        run: /bin/bash tests/test.sh
+        run: |
+          # Exercise the system Bash and BSD tools on macOS, including env shebangs.
+          export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+          /bin/bash --version
+          /bin/bash tests/test.sh

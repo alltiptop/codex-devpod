@@ -51,9 +51,9 @@ free_port() {
   python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
 }
 
-bash -n "$subject"
+"$BASH" -n "$subject"
 sh -n "$installer"
-/bin/bash "$project_root/tests/remote-scripts.sh"
+"$BASH" "$project_root/tests/remote-scripts.sh"
 
 if command -v ssh >/dev/null 2>&1; then
   ssh -G -F /dev/null codex-devpod.invalid >/dev/null 2>&1 || fail "host OpenSSH does not support config inspection"
@@ -161,8 +161,8 @@ while True:
         break
 
     chunks.append(chunk)
-    prompt = b"Update? [y/N]" if command else b"Continue? [y/N]"
-    if not answered and prompt in b"".join(chunks):
+    prompts = (b"Update? [y/N]", b"Continue? [y/N]", b"Choose [1/2/3] (default: 1):")
+    if not answered and any(prompt in b"".join(chunks) for prompt in prompts):
         os.write(master, (answer + "\n").encode())
         answered = True
 
@@ -401,6 +401,8 @@ case "$command_string" in
     printf '__CODEX_DEVPOD_PREFLIGHT_CODEX_VERSION__%s\n' "$remote_version"
     printf '__CODEX_DEVPOD_PREFLIGHT_SHA256__%s\n' "${MOCK_REMOTE_SHA256:-yes}"
     printf '__CODEX_DEVPOD_PREFLIGHT_GZIP__%s\n' "${MOCK_REMOTE_GZIP:-yes}"
+    printf '__CODEX_DEVPOD_PREFLIGHT_BWRAP__%s\n' "${MOCK_REMOTE_BWRAP:-yes}"
+    printf '__CODEX_DEVPOD_PREFLIGHT_PACKAGE_MANAGER__%s\n' "${MOCK_PACKAGE_MANAGER:-apk}"
     if [[ -n $cached_hash ]]; then
       printf '__CODEX_DEVPOD_PREFLIGHT_CACHED__%s\n' "/tmp/mock-codex-devpod-cache/codex-devpod/bin/codex-cli_9.9.9/$target/codex"
       printf '__CODEX_DEVPOD_PREFLIGHT_CACHED_HASH__%s\n' "$cached_hash"
@@ -507,13 +509,17 @@ case "$url" in
 esac
 MOCK_CURL
 
-chmod 0755 "$test_root/bin/codex" "$test_root/bin/devpod" "$test_root/bin/ssh" "$test_root/bin/curl"
+# Presence-only fixture for the test that executes preflight as POSIX shell.
+printf '#!/bin/sh\nexit 99\n' >"$test_root/bin/bwrap"
+chmod 0755 "$test_root/bin/codex" "$test_root/bin/devpod" "$test_root/bin/ssh" "$test_root/bin/curl" "$test_root/bin/bwrap"
 
 # Direct function tests do not depend on the executable startup order.
 # shellcheck source=tests/unit.sh
 source "$project_root/tests/unit.sh"
 # shellcheck source=tests/update-policy.sh
 source "$project_root/tests/update-policy.sh"
+# shellcheck source=tests/sandbox.sh
+source "$project_root/tests/sandbox.sh"
 
 # Invalid local settings must fail before probing Codex, SSH, or DevPod.
 for setting in \
@@ -593,7 +599,7 @@ PATH="$test_root/bin:$PATH" \
   "$subject" demo-workspace 2>"$startup_log"
 
 assert_contains "$startup_log" 'checking DevPod (first setup can take some time)'
-assert_contains "$startup_log" 'checks: pwd; cache path; uname; command -v codex; codex --version; SHA-256 when syncing'
+assert_contains "$startup_log" 'checks: pwd; cache path; uname; command -v codex; codex --version; bwrap on Linux; SHA-256 when syncing'
 ansi_escape=$(printf '\033')
 assert_not_contains "$startup_log" "$ansi_escape"
 [[ $(devpod_call_count) == 3 ]] || fail "warm startup did not use separate preflight, exec-server, and tunnel connections"
@@ -883,14 +889,14 @@ IFS= read -r remaining
 PROMPT_SH
 for answer in y n ''; do
   prompt_log="$test_root/prompt-${answer:-default}.log"
-  python3 "$stream_install_capture" "$answer" "$prompt_log" "$prompt_script" /bin/bash "$prompt_script" "$subject" "$prompt_input"
+  python3 "$stream_install_capture" "$answer" "$prompt_log" "$prompt_script" "$BASH" "$prompt_script" "$subject" "$prompt_input"
   if [[ $answer == y ]]; then
     assert_contains "$prompt_log" 'selected-update'
   else
     assert_contains "$prompt_log" 'selected-existing'
   fi
 done
-python3 "$no_tty_capture" y "$test_root/prompt-no-tty.log" /bin/bash "$prompt_script" "$subject" "$prompt_input"
+python3 "$no_tty_capture" y "$test_root/prompt-no-tty.log" "$BASH" "$prompt_script" "$subject" "$prompt_input"
 assert_contains "$test_root/prompt-no-tty.log" 'selected-existing'
 assert_contains "$test_root/prompt-no-tty.log" '--sync=always'
 

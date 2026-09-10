@@ -162,6 +162,30 @@ run together in one DevPod SSH command on normal startup. The first setup, or
 the first run after a host Codex update, can take some time while the executable
 is checksummed and cached; the transfer steps are shown in the console.
 
+For a Linux container, preflight also checks whether `bwrap` is on its `PATH`.
+If it is missing, the wrapper shows a Dockerfile installation command based on
+the available package manager (`apk`, `apt-get`/`apt`, `dnf`, `microdnf`, or `yum`)
+and offers:
+
+```text
+1. Exit and install Bubblewrap in the container (recommended)
+2. Continue without Codex sandbox (container isolation only)
+3. Continue with read-only sandbox (approvals on request)
+```
+
+Enter selects option 1. Option 2 uses `--sandbox danger-full-access` and keeps
+the configured approval policy. Option 3 uses `--sandbox read-only
+--ask-for-approval on-request`; commands may still fail without `bwrap`, and
+Codex may request approval to execute them outside the sandbox. This does not
+guarantee a prompt before every command. The selected mode overrides conflicting
+forwarded sandbox flags for this invocation. Container permissions still apply;
+host MCP integrations continue to run on the host.
+
+The menu reads from the controlling terminal, preserving piped input for Codex.
+Without an interactive terminal, startup stops when `bwrap` is missing. The
+wrapper does not install packages or change container configuration. This is an
+executable presence check, not a test of namespace or sandbox functionality.
+
 In an interactive terminal, the `codex-devpod:` prefix is blue, warnings are
 orange, and errors are red. Redirected output and CI logs contain no ANSI color
 codes. Set `NO_COLOR=1` to disable colors explicitly.

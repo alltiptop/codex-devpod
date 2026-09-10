@@ -20,7 +20,8 @@
 
   check_jsonc() {
     local expected_status=$1 expected=$2 document=$3 actual status=0
-    actual=$(jsonc_string_property /dev/stdin workspaceFolder <<<"$document") || status=$?
+    # Bash 3.2 otherwise fires the inherited ERR trap for expected parse errors.
+    actual=$(jsonc_string_property /dev/stdin workspaceFolder <<<"$document" || exit "$?") || status=$?
     [[ $status -eq $expected_status && $actual == "$expected" ]] ||
       fail "JSONC status $status/value '$actual'; expected $expected_status/'$expected' for $document"
   }
