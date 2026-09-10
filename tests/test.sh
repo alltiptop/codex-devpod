@@ -59,9 +59,9 @@ if command -v ssh >/dev/null 2>&1; then
   ssh -G -F /dev/null codex-devpod.invalid >/dev/null 2>&1 || fail "host OpenSSH does not support config inspection"
 fi
 
-[[ $($subject --version) == "codex-devpod 0.1.3" ]] || fail "unexpected version output"
+[[ $($subject --version) == "codex-devpod 0.1.4" ]] || fail "unexpected version output"
 installer_version=$(sed -n 's/^program_version=//p' "$installer")
-[[ $installer_version == 0.1.3 ]] || fail "installer version does not match the wrapper version"
+[[ $installer_version == 0.1.4 ]] || fail "installer version does not match the wrapper version"
 $subject --help | grep -F 'Run host-authenticated Codex' >/dev/null || fail "help output is missing"
 
 if $subject --sync invalid demo >/dev/null 2>&1; then
@@ -935,9 +935,9 @@ PATH="$test_root/bin:$PATH" \
   python3 "$stream_install_capture" y "$remote_install_log" "$installer"
 assert_contains "$remote_install_log" "codex-devpod is not installed at $remote_install_dir/codex-devpod and will be installed."
 assert_contains "$remote_install_log" 'Continue? [y/N]'
-assert_contains "$remote_install_log" 'Downloading codex-devpod 0.1.3'
+assert_contains "$remote_install_log" 'Downloading codex-devpod 0.1.4'
 assert_contains "$remote_install_log" "Installed $remote_install_dir/codex-devpod"
-assert_contains "$remote_curl_log" 'https://raw.githubusercontent.com/alltiptop/codex-devpod/v0.1.3/bin/codex-devpod'
+assert_contains "$remote_curl_log" 'https://raw.githubusercontent.com/alltiptop/codex-devpod/v0.1.4/bin/codex-devpod'
 cmp -s "$subject" "$remote_install_dir/codex-devpod" || fail "streamed installer did not install the downloaded wrapper"
 
 remote_update_log="$test_root/remote-update.log"
@@ -959,7 +959,7 @@ if PATH="$test_root/bin:$PATH" \
   python3 "$stream_install_capture" y "$remote_failure_log" "$installer"; then
   fail "streamed installer accepted a failed download"
 fi
-assert_contains "$remote_failure_log" 'failed to download codex-devpod 0.1.3'
+assert_contains "$remote_failure_log" 'failed to download codex-devpod 0.1.4'
 [[ $(file_sha256 "$remote_install_dir/codex-devpod") == "$remote_before_failure" ]] || fail "failed download changed the installed wrapper"
 
 remote_declined_dir="$test_root/remote-declined-bin"
