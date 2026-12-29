@@ -175,37 +175,56 @@ normalize_arch() {
 
 # Only send metadata until the host build is a plausible container candidate.
 # Matching library bytes is deliberately stricter than matching SONAMEs/versions.
-host_binary_manifest() {
-  local binary=$1 remote_os=$2 remote_arch=$3 headers segments dynamic interpreter listing libraries library checksum
-  [[ $(uname -s) == "$remote_os" && $remote_os == Linux ]] || return 1
-  [[ -z ${LD_LIBRARY_PATH:-}${LD_PRELOAD:-}${LD_AUDIT:-} && ! -s /etc/ld.so.preload ]] || return 1
-  command -v readelf >/dev/null 2>&1 || return 1
-  [[ $(native_binary_magic "$binary") == 7f454c46 ]] || return 1
-  headers=$(LC_ALL=C readelf -hW "$binary" 2>/dev/null) || return 1
-  [[ $headers == *ELF64* && $headers == *"little endian"* ]] || return 1
+host_binary_manifest() (
+  local binary=$1 remote_os=$2 remote_arch=$3 magic headers segments dynamic tag interpreter listing libraries library checksum
+  # Exit only this subshell. Keep diagnostics out of the manifest on stdout.
+  reject_elf() {
+    local detail=''
+    if (($# == 2)); then
+      printf -v detail ' (%q)' "${2:0:256}"
+    fi
+    debug "host ELF check failed: $1$detail"
+    exit 1
+  }
+
+  [[ $remote_os == Linux ]] || reject_elf "unsupported remote OS" "$remote_os"
+  [[ $(uname -s) == Linux ]] || reject_elf "host OS is not Linux"
+  [[ -z ${LD_LIBRARY_PATH:-} ]] || reject_elf "LD_LIBRARY_PATH is set"
+  [[ -z ${LD_PRELOAD:-} ]] || reject_elf "LD_PRELOAD is set"
+  [[ -z ${LD_AUDIT:-} ]] || reject_elf "LD_AUDIT is set"
+  [[ ! -s /etc/ld.so.preload ]] || reject_elf "/etc/ld.so.preload is nonempty"
+  command -v readelf >/dev/null 2>&1 || reject_elf "readelf not found"
+  magic=$(native_binary_magic "$binary") || reject_elf "could not read binary magic"
+  [[ $magic == 7f454c46 ]] || reject_elf "unexpected ELF magic" "$magic"
+  headers=$(LC_ALL=C readelf -hW "$binary" 2>/dev/null) || reject_elf "readelf -hW exited with status $?"
+  [[ $headers == *ELF64* ]] || reject_elf "readelf -hW did not report ELF64"
+  [[ $headers == *"little endian"* ]] || reject_elf "readelf -hW did not report little endian"
   case "$(normalize_arch "$remote_arch")" in
-    x86_64) [[ $headers == *"Advanced Micro Devices X86-64"* ]] || return 1 ;;
-    arm64) [[ $headers == *AArch64* ]] || return 1 ;;
-    *) return 1 ;;
+    x86_64) [[ $headers == *"Advanced Micro Devices X86-64"* ]] || reject_elf "readelf -hW did not report x86_64" ;;
+    arm64) [[ $headers == *AArch64* ]] || reject_elf "readelf -hW did not report AArch64" ;;
+    *) reject_elf "unsupported remote architecture" "$remote_arch" ;;
   esac
-  segments=$(LC_ALL=C readelf -lW "$binary" 2>/dev/null) || return 1
-  dynamic=$(LC_ALL=C readelf -dW "$binary" 2>/dev/null) || return 1
+  segments=$(LC_ALL=C readelf -lW "$binary" 2>/dev/null) || reject_elf "readelf -lW exited with status $?"
+  dynamic=$(LC_ALL=C readelf -dW "$binary" 2>/dev/null) || reject_elf "readelf -dW exited with status $?"
   # Custom search paths and loader hooks need a fuller resolver; use portable.
-  [[ $dynamic != *RPATH* && $dynamic != *RUNPATH* && $dynamic != *AUDIT* &&
-    $dynamic != *FILTER* && $dynamic != *AUXILIARY* && $dynamic != *NODEFLIB* ]] || return 1
-  interpreter=$(printf '%s\n' "$segments" | sed -n 's/.*Requesting program interpreter: \([^]]*\)].*/\1/p')
+  for tag in RPATH RUNPATH AUDIT FILTER AUXILIARY NODEFLIB; do
+    [[ $dynamic != *"$tag"* ]] || reject_elf "unsupported dynamic tag $tag"
+  done
+  interpreter=$(printf '%s\n' "$segments" | sed -n 's/.*Requesting program interpreter: \([^]]*\)].*/\1/p') ||
+    reject_elf "could not parse readelf -lW output"
   if [[ -z $interpreter ]]; then
-    [[ $segments != *INTERP* && $dynamic != *NEEDED* ]] || return 1
+    [[ $segments != *INTERP* ]] || reject_elf "INTERP segment has no recognized interpreter path"
+    [[ $dynamic != *NEEDED* ]] || reject_elf "NEEDED entries without an interpreter"
     printf '%s\n' static
     return 0
   fi
   # Invoke only a recognized system loader in list mode, never the executable.
   case "$interpreter" in
     /lib64/ld-linux-x86-64.so.2 | /lib/ld-linux-aarch64.so.1 | /lib/ld-musl-x86_64.so.1 | /lib/ld-musl-aarch64.so.1) ;;
-    *) return 1 ;;
+    *) reject_elf "unrecognized interpreter" "$interpreter" ;;
   esac
-  [[ -x $interpreter ]] || return 1
-  listing=$(LC_ALL=C "$interpreter" --list "$binary" 2>/dev/null) || return 1
+  [[ -x $interpreter ]] || reject_elf "interpreter missing or not executable" "$interpreter"
+  listing=$(LC_ALL=C "$interpreter" --list "$binary" 2>/dev/null) || reject_elf "loader --list exited with status $?" "$interpreter"
   libraries=$(printf '%s\n' "$listing" | LC_ALL=C awk '
     /linux-vdso/ { next }
     /^[[:space:]]*$/ { next }
@@ -215,17 +234,17 @@ host_binary_manifest() {
       sub(/[[:space:]]+\(0x[0-9a-fA-F]+\)$/, "")
       if ($0 !~ /^\// || $0 ~ /[\t\r]/) exit 1
       print
-    }') || return 1
-  [[ -n $libraries ]] || return 1
+    }') || reject_elf "could not parse loader --list output" "$listing"
+  [[ -n $libraries ]] || reject_elf "loader --list returned no library paths"
   libraries="$interpreter"$'\n'"$libraries"
   printf '%s\n' dynamic
   while IFS= read -r library; do
-    [[ -f $library ]] || return 1
-    checksum=$(sha256_file "$library") || return 1
-    [[ $checksum =~ ^[0-9a-f]{64}$ ]] || return 1
+    [[ -f $library ]] || reject_elf "library file not found" "$library"
+    checksum=$(sha256_file "$library") || reject_elf "SHA-256 command failed" "$library"
+    [[ $checksum =~ ^[0-9a-f]{64}$ ]] || reject_elf "invalid SHA-256 output" "$library"
     printf '%s\t%s\n' "$checksum" "$library"
   done <<<"$libraries"
-}
+)
 
 host_compatibility_script() {
   remote_assignment manifest "$1"

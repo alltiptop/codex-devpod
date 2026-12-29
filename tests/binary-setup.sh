@@ -212,7 +212,8 @@ PY
     unset FIXTURE_LIBRARY_MISMATCH
     cc -O0 -Wl,--dynamic-linker=/missing/ld-test.so "$fixture/codex.c" -o "$fixture/missing-loader"
     host_sync_binary=$fixture/missing-loader
-    if host_binary_compatible "$preflight_remote_os" "$preflight_remote_arch"; then fail 'missing loader accepted'; fi
+    if host_binary_compatible "$preflight_remote_os" "$preflight_remote_arch" 2>"$fixture/loader.log"; then fail 'missing loader accepted'; fi
+    assert_contains "$fixture/loader.log" 'host ELF check failed: unrecognized interpreter (/missing/ld-test.so)'
     check_missing_loader_fallback() {
       local host_version='codex-cli 10.0.0'
       local preflight_portable_version='' preflight_portable_hash=''
