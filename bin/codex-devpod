@@ -65,6 +65,8 @@ Options:
                          (env: CODEX_DEVPOD_SYNC; default: auto)
   --version=RELEASE      Portable release: latest (default), rust-v0.153.4,
                          or 0.153.4 (env: CODEX_DEVPOD_VERSION)
+  --no-host-hooks        Omit the host hooks.json from this DevPod session
+                         (env: CODEX_DEVPOD_NO_HOST_HOOKS=1)
   --debug                Keep runtime logs and print extra diagnostics
   -h, --help             Show this help
   -V, --version          Show the version
@@ -1036,6 +1038,7 @@ cleanup_runtime() {
   stop_process "$remote_pid" 2>/dev/null
   rm -f "$app_token_file"
   rm -rf "$app_codex_home"
+  rmdir "$runtime_dir/host-home" 2>/dev/null || true
 
   if ((keep_logs == 1 || status != 0)); then
     log "runtime logs: $runtime_dir"
@@ -1151,12 +1154,72 @@ start_execution_transport() {
   return 1
 }
 
+# A host hook starts in the session cwd before its command can change directory.
+# Give only the app-server a view of the local project at the container path.
+prepare_app_command() {
+  local top entry target mount
+  app_command=("$host_codex")
+  app_home=$app_codex_home
+  app_link_root=$host_codex_home
+  [[ $no_host_hooks == 0 && -f $host_codex_home/hooks.json && ! -d $remote_workdir ]] || return 0
+
+  if [[ -z $local_project_root || $local_workdir_candidate != "$remote_workdir" ]]; then
+    warn "host hooks cannot use $remote_workdir; run codex-devpod from the local devcontainer project to map it"
+    return 0
+  fi
+  if mount=$(jsonc_string_property "$local_devcontainer_config" workspaceMount); then
+    # Only mirror an explicit mount when it binds this project at the session cwd.
+    # shellcheck disable=SC2016
+    if [[ ,$mount, != *',source=${localWorkspaceFolder},'* || ,$mount, != *",target=$remote_workdir,"* || ,$mount, != *,type=bind,* ]]; then
+      warn "workspaceMount does not identify the local project at $remote_workdir; skipping host path mapping"
+      return 0
+    fi
+  fi
+  top=${remote_workdir#/}
+  top=/${top%%/*}
+  # Never cover an existing host path or create a mount point under a host bind.
+  if [[ -e $top || -L $top || $remote_workdir/ == */../* || $remote_workdir/ == */./* ]]; then
+    warn "cannot safely map $remote_workdir for host hooks; leaving host paths unchanged"
+    return 0
+  fi
+  if [[ $(uname -s) != Linux ]] || ! command -v bwrap >/dev/null 2>&1 || ! command -v readlink >/dev/null 2>&1; then
+    warn "host hooks need Bubblewrap and readlink on Linux to use the container-only directory $remote_workdir"
+    return 0
+  fi
+
+  # Rebuild / in a private mount namespace. Binding / itself would require
+  # creating the missing mount point on the host.
+  app_command=(bwrap --die-with-parent)
+  for entry in /* /.[!.]* /..?*; do
+    if [[ -L $entry ]]; then
+      target=$(readlink "$entry") || return 1
+      app_command+=(--symlink "$target" "$entry")
+    elif [[ -e $entry ]]; then
+      app_command+=(--dev-bind "$entry" "$entry")
+    fi
+  done
+
+  # Codex keys hook trust by source path. Keep CODEX_HOME stable while the
+  # per-run environments.toml and links still live in the temporary view.
+  app_link_root=$runtime_dir/host-home
+  mkdir -p "$app_link_root" || return 1
+  app_home=$host_codex_home
+  app_command+=(
+    --ro-bind "$local_project_root" "$remote_workdir"
+    --bind "$host_codex_home" "$app_link_root"
+    --bind "$app_codex_home" "$app_home"
+    -- "$host_codex"
+  )
+  debug "host hook workspace: $local_project_root -> $remote_workdir (read-only)"
+}
+
 start_app_server() {
   local attempt
   local deadline
   local name
   local source
 
+  prepare_app_command || return 1
   for ((attempt = 1; attempt <= 3; attempt++)); do
     if [[ -z $local_app_port ]]; then
       local_app_port=$(pick_local_port) || die "could not allocate an app-server port"
@@ -1178,7 +1241,8 @@ start_app_server() {
       [[ -e $source || -L $source ]] || continue
       name=${source##*/}
       [[ $name == environments.toml ]] && continue
-      ln -s "$source" "$app_codex_home/$name" || return 1
+      [[ $name == hooks.json && $no_host_hooks == 1 ]] && continue
+      ln -s "$app_link_root/$name" "$app_codex_home/$name" || return 1
     done
     printf '%s\n' \
       'default = "remote"' \
@@ -1190,8 +1254,8 @@ start_app_server() {
       >"$app_environments_file" || return 1
 
     : >"$app_log"
-    CODEX_HOME="$app_codex_home" CODEX_EXEC_SERVER_URL="ws://127.0.0.1:$local_exec_port" \
-      "$host_codex" "${app_server_args[@]}" \
+    CODEX_HOME="$app_home" CODEX_EXEC_SERVER_URL="ws://127.0.0.1:$local_exec_port" \
+      "${app_command[@]}" "${app_server_args[@]}" \
       --listen "ws://127.0.0.1:$local_app_port" \
       --ws-auth capability-token \
       --ws-token-file "$app_token_file" \
@@ -1242,6 +1306,7 @@ initialize_options() {
 
   local_project_root=""
   local_devcontainer_config=""
+  local_workdir_candidate=""
   devcontainer_discovery_error=""
 
   release_metadata=""
@@ -1257,11 +1322,15 @@ initialize_options() {
   sync_mode=${CODEX_DEVPOD_SYNC:-auto}
   codex_release=${CODEX_DEVPOD_VERSION:-latest}
   ready_timeout=${CODEX_DEVPOD_TIMEOUT:-20}
+  no_host_hooks=0
   debug_enabled=0
   keep_logs=0
   codex_args=()
   codex_arg_count=0
 
+  if is_true "${CODEX_DEVPOD_NO_HOST_HOOKS:-}"; then
+    no_host_hooks=1
+  fi
   if is_true "${CODEX_DEVPOD_DEBUG:-}"; then
     debug_enabled=1
     keep_logs=1
@@ -1312,6 +1381,10 @@ parse_options() {
       --sync=*)
         sync_mode=${1#*=}
         require_value --sync "$sync_mode"
+        shift
+        ;;
+      --no-host-hooks)
+        no_host_hooks=1
         shift
         ;;
       --debug)

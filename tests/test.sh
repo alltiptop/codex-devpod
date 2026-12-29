@@ -281,6 +281,22 @@ case "${1:-}" in
       printf '%s\n' 'mock app-server cannot see host Codex state' >&2
       exit 66
     fi
+    if [[ ${MOCK_EXPECT_NO_HOST_HOOKS:-0} == 1 && ( -e $CODEX_HOME/hooks.json || -L $CODEX_HOME/hooks.json ) ]]; then
+      printf '%s\n' 'mock app-server unexpectedly inherited host hooks.json' >&2
+      exit 66
+    fi
+    if [[ -n ${MOCK_HOOK_WORKDIR:-} ]]; then
+      [[ $CODEX_HOME == "$MOCK_HOOK_HOME" ]] || exit 66
+      python3 - "$MOCK_HOOK_WORKDIR" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+
+hooks = json.loads((Path(os.environ["CODEX_HOME"]) / "hooks.json").read_text())
+command = hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+assert subprocess.check_output(["/bin/sh", "-c", command], cwd=sys.argv[1]) == b"project marker\n"
+assert os.statvfs(sys.argv[1]).f_flag & os.ST_RDONLY
+PY
+    fi
     if [[ -n ${MOCK_EXPECT_MCP_CWD:-} ]]; then
       expected_override="mcp_servers.hosttool.cwd=\"$MOCK_EXPECT_MCP_CWD\""
       found_override=0
@@ -560,6 +576,8 @@ remote_exec_port=$(free_port)
 host_codex_home="$test_root/host-codex-home"
 mkdir -p "$host_codex_home"
 : >"$host_codex_home/global-marker"
+printf '%s\n' '{"hooks":{}}' >"$host_codex_home/hooks.json"
+unset CODEX_DEVPOD_NO_HOST_HOOKS
 cat >"$host_codex_home/config.toml" <<'TOML'
 [mcp_servers.hosttool]
 command = "/bin/true"
@@ -580,7 +598,7 @@ PATH="$test_root/bin:$PATH" \
   MOCK_DEVPOD_LOG="$devpod_log" \
   MOCK_SSH_LOG="$ssh_log" \
   MOCK_LISTENER="$listener" \
-  MOCK_HOST_CODEX_MARKER=global-marker \
+  MOCK_HOST_CODEX_MARKER=hooks.json \
   MOCK_EXPECT_MCP_CWD="$host_launch_cwd" \
   OPENAI_API_KEY="$secret_value" \
   CODEX_API_KEY="$secret_value" \
@@ -646,6 +664,9 @@ devpod_calls_before=$(devpod_call_count)
 
 PATH="$test_root/bin:$PATH" \
   HOME="$executed_home" \
+  CODEX_HOME="$host_codex_home" \
+  MOCK_HOST_CODEX_MARKER=global-marker \
+  MOCK_EXPECT_NO_HOST_HOOKS=1 \
   XDG_CACHE_HOME='' \
   MOCK_CODEX_LOG="$codex_log" \
   MOCK_DEVPOD_LOG="$devpod_log" \
@@ -659,10 +680,12 @@ PATH="$test_root/bin:$PATH" \
   CODEX_DEVPOD_LOCAL_APP_PORT="$executed_app_port" \
   CODEX_DEVPOD_REMOTE_EXEC_PORT="$executed_remote_port" \
   CODEX_DEVPOD_TIMEOUT=5 \
-  "$subject" --workdir "$executed_workdir" demo-workspace -- --model executed-preflight
+  "$subject" --no-host-hooks --workdir "$executed_workdir" demo-workspace -- --model executed-preflight
 
 [[ $(devpod_call_count) == $((devpod_calls_before + 3)) ]] || fail "executed POSIX preflight used unexpected DevPod connections"
 assert_contains "$codex_log" 'executed-preflight'
+assert_not_contains "$codex_log" '--no-host-hooks'
+assert_contains "$host_codex_home/hooks.json" '{"hooks":{}}'
 
 local_project="$test_root/local-project"
 mkdir -p "$local_project/.devcontainer" "$local_project/src/nested"
@@ -686,6 +709,10 @@ devpod_calls_before=$(devpod_call_count)
 (
   cd "$local_project/src/nested"
   PATH="$test_root/bin:$PATH" \
+    CODEX_HOME="$host_codex_home" \
+    CODEX_DEVPOD_NO_HOST_HOOKS=1 \
+    MOCK_HOST_CODEX_MARKER=config.toml \
+    MOCK_EXPECT_NO_HOST_HOOKS=1 \
     MOCK_CODEX_LOG="$codex_log" \
     MOCK_DEVPOD_LOG="$devpod_log" \
     MOCK_SSH_LOG="$ssh_log" \
@@ -704,8 +731,35 @@ assert_contains "$devpod_log" "$local_project"
 assert_contains "$devpod_log" '/workspaces/local-project'
 assert_contains "$codex_log" '/workspaces/local-project'
 assert_contains "$codex_log" 'inferred-model'
+assert_contains "$host_codex_home/hooks.json" '{"hooks":{}}'
 [[ $(wc -l <"$ssh_log") -eq "$ssh_lines_before" ]] || fail "local devcontainer discovery unexpectedly used an SSH alias"
 [[ $(devpod_call_count) == $((devpod_calls_before + 3)) ]] || fail "inferred warm startup used unexpected DevPod connections"
+
+# Exercise a real hook cwd and a private mount without starting a container.
+if [[ $(uname -s) == Linux ]] && command -v bwrap >/dev/null 2>&1 &&
+  bwrap --ro-bind / / -- /bin/true 2>/dev/null; then
+  hook_project="$test_root/hook project"
+  hook_home="$test_root/hook home"
+  hook_workdir="/${test_root##*/}/workspace"
+  mkdir -p "$hook_project/.devcontainer" "$hook_project/src" "$hook_home"
+  # shellcheck disable=SC2016
+  printf '{"workspaceFolder":"%s","workspaceMount":"source=${localWorkspaceFolder},target=%s,type=bind"}\n' \
+    "$hook_workdir" "$hook_workdir" >"$hook_project/.devcontainer/devcontainer.json"
+  printf '%s\n' 'project marker' >"$hook_project/marker"
+  printf '%s\n' '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"cat marker","onFailure":"block"}]}]}}' >"$hook_home/hooks.json"
+  printf '%s\n' 'host registry' >"$hook_home/environments.toml"
+  (
+    cd "$hook_project/src"
+    CODEX_HOME="$hook_home" MOCK_HOOK_HOME="$hook_home" MOCK_HOOK_WORKDIR="$hook_workdir" \
+      MOCK_CODEX_LOG="$codex_log" MOCK_DEVPOD_LOG="$devpod_log" MOCK_LISTENER="$listener" \
+      CODEX_DEVPOD_CODEX="$test_root/bin/codex" CODEX_DEVPOD_DEVPOD="$test_root/bin/devpod" \
+      CODEX_DEVPOD_REMOTE_CODEX=/remote/bin/codex CODEX_DEVPOD_TIMEOUT=5 \
+      "$subject"
+  )
+  [[ ! -e $hook_workdir ]] || fail 'hook workspace leaked onto the host'
+  assert_contains "$hook_home/environments.toml" 'host registry'
+  assert_contains "$codex_log" "$hook_workdir"
+fi
 
 sync_binary="$test_root/mock-native-codex"
 printf '\177ELFmock-codex-binary\n' >"$sync_binary"

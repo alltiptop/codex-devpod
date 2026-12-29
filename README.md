@@ -68,6 +68,7 @@ Conditional and optional dependencies:
 | --- | --- | --- |
 | `curl` | One-line installation, release checks, and portable Codex downloads | Use an existing compatible binary or verified download cache |
 | `readelf` (Linux host) | Inspecting host ELF architecture and dynamic dependencies before upload | Download the official container-compatible build |
+| `bwrap` and `readlink` (Linux host) | Giving host hooks a read-only view of a local project at its container path | Use a working directory that also exists on the host |
 | `python3` | Validating release metadata, SHA-256 and safely extracting portable downloads on the host | Use an existing compatible binary with `--sync=never` |
 | OpenSSH client with `ssh -G` | Automatic `workdir` detection for an explicitly named DevPod workspace | Run without `WORKSPACE` from a project containing `.devcontainer`, or pass `--workdir` |
 | `python3` or `python` | Selecting free local ports | Bash chooses and probes random high ports |
@@ -156,6 +157,32 @@ with a warning and ask for an explicit workspace or `--workdir`.
 An explicit workspace can be a DevPod name or folder accepted by `devpod ssh`.
 Wrapper options go before it; remaining arguments are passed to the Codex TUI.
 Use `--` before Codex arguments when omitting `WORKSPACE`.
+
+By default, the host app-server inherits `$CODEX_HOME/hooks.json` (usually
+`~/.codex/hooks.json`). Command hooks start in the session working directory.
+On Linux, run `codex-devpod` from the local project or a subdirectory to let
+Bubblewrap map the project read-only at a container-only path such as
+`/workspace`. The mapping is private to the app-server and its children.
+Codex still runs workspace commands and edits files through DevPod.
+
+The mapping requires automatic workspace and workdir detection, a missing
+top-level directory on the host, and a local project mount. An explicit
+`workspaceMount` must bind `${localWorkspaceFolder}` at the working directory.
+The app-server keeps the normal hook source path so Codex can reuse its trust
+decisions. Review new or changed hooks with `/hooks` when prompted.
+
+Without a matching host directory, a command hook can fail with
+`No such file or directory (os error 2)`. To omit the host file for one
+session, use `--no-host-hooks`.
+
+```sh
+codex-devpod --no-host-hooks
+codex-devpod --no-host-hooks my-workspace
+```
+
+This skips all checks defined in that file, including blocking hooks. It
+leaves the host file and ordinary Codex sessions unchanged. Hooks defined in
+`config.toml`, projects, plugins, or system configuration still apply.
 
 Before connecting, the wrapper prints a short list of its remote checks. They
 run together in one DevPod SSH command on normal startup. The first setup, or
@@ -264,6 +291,7 @@ automatic detection/default:
 | `CODEX_DEVPOD_REMOTE_CODEX`     | Container Codex command or path; disables sync        | Auto-detected                   |
 | `CODEX_DEVPOD_SYNC`             | Update policy: `auto` (ask), `always`, or `never`  | `auto`                          |
 | `CODEX_DEVPOD_VERSION`          | Portable release: `latest`, release tag, or version | `latest`                        |
+| `CODEX_DEVPOD_NO_HOST_HOOKS`    | Set to `1` to omit the host `hooks.json`              | Disabled                        |
 | `CODEX_DEVPOD_CODEX`            | Host Codex command or path                            | `codex`                         |
 | `CODEX_DEVPOD_HOST_BINARY`      | Standalone host binary used for sync                  | Resolved host Codex executable  |
 | `CODEX_DEVPOD_DEVPOD`           | DevPod command or path                                | `devpod`                        |
